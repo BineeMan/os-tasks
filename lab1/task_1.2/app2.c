@@ -1,30 +1,45 @@
 #define _GNU_SOURCE
-#include <errno.h>
 #include <pthread.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
-#include <sys/types.h>
 #include <unistd.h>
 
 void* mythread(void* arg) {
     printf("mythread [%d %d %d]: Hello from mythread!\n", getpid(), getppid(),
            gettid());
-    return NULL;
+    int* val = malloc(sizeof(int));
+    *val = 42;
+    return val;
 }
 
 int main() {
     pthread_t tid;
     int err;
-
     printf("main [%d %d %d]: Hello from main!\n", getpid(), getppid(),
            gettid());
-
     err = pthread_create(&tid, NULL, mythread, NULL);
+
     if (err) {
         printf("main: pthread_create() failed: %s\n", strerror(err));
         return -1;
     }
 
-	pthread_join(tid, NULL);
+    printf("created new thread, tid = %ld\n", tid);
+    
+    void* thread_result;
+    err = pthread_join(tid, &thread_result);
+
+    if (err) {
+        printf("main: pthread_join() failed: %s\n", strerror(err));
+        return -1;
+    }
+    if (thread_result == NULL) {
+        printf("main: thread returned NULL\n");
+        return -1;
+    }
+    printf("Thread returned: %d\n", *(int*)thread_result);
+    free(thread_result);
+
     return 0;
 }
