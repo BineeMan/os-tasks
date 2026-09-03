@@ -25,6 +25,9 @@ int main() {
         return -1;
     }
 
-    pthread_join(tid, NULL);
+    //pthread_join(tid, NULL);
+    //pthread_detach(tid);
+    //sleep(1);
+    pthread_exit(NULL);
     return 0;
 }

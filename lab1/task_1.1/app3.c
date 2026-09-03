@@ -23,19 +23,6 @@ void* mythread(void* arg) {
         printf("pthread_self() != thread ID\n");
     }
 
-    // pthread_create всегда совпадают, так как pthread_create записывает TID
-    // нового потока в tid[i], а pthread_self() возвращает TID текущего потока
-
-    // pthread_t — непрозрачный тип, который может быть не числом, а структурой.
-    // прямое сравнение pthread_self() == tid неправильно, так как структура
-    // pthread_t зависит от реализации. pthread_equal выполянет правильное
-    // сравнение, возвращая 1 при совпадении и 0 при несовпадении
-
-    // у локальной и константной локальной переменных разные адреса - они
-    // хранятся на стеке. каждый поток имеет собственный стек. у статической
-    // локальной и глобальной переменных одинаковые адреса - они хранятся в
-    // сегменте данных, который общий для всех потоков.
-    
     printf("\nlocal = %p, "
            "local_static = %p, "
            "local_const = %p, "
@@ -45,23 +32,17 @@ void* mythread(void* arg) {
     GlobalVar *= 2;
     printf("local = %d, global = %d\n", local_var, GlobalVar);
 
-    // изменения локальной переменной не видны другим потокам, так как она
-    // хранится на стеке. это изолированная переменная глобальная переменная -
-    // разделяемая. ее изменения видны другим потокам.
-
     sleep(999);
     return NULL;
 }
 
 int main() {
     pthread_t tid[5];
-    int err;
-
-    printf("main [%d %d %d]: Hello from main!\n", getpid(), getppid(),
-           gettid());
-
+    pthread_t* arg_for_thread[5];
+    printf("main [%d %d %d]: Hello from main!\n", getpid(), getppid(), gettid());
+    
     for (int i = 0; i < 5; i++) {
-        err = pthread_create(&tid[i], NULL, mythread, (void*)&tid[i]);
+        int err = pthread_create(&tid[i], NULL, mythread, (void*)&tid[i]);
         if (err) {
             printf("main: pthread_create() failed for thread %d: %s\n", i,
                    strerror(err));
@@ -73,7 +54,7 @@ int main() {
     sleep(30);
 
     for (int i = 0; i < 5; i++) {
-        err = pthread_join(tid[i], NULL);
+        int err = pthread_join(tid[i], NULL);
         if (err) {
             printf("main: pthread_join() failed for thread %d: %s\n", i,
                    strerror(err));
