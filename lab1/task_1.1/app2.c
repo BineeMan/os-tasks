@@ -7,7 +7,7 @@
 #include <sys/types.h>
 #include <unistd.h>
 
-void* mythread(void* arg) {
+void* doWork(void* arg) {
     printf("mythread [%d %d %d]: Hello from mythread!\n", getpid(), getppid(),
            gettid());
     return NULL;
@@ -20,7 +20,7 @@ int main() {
            gettid());
 
     for (int i = 0; i < 5; i++) {
-        int err = pthread_create(&tid[i], NULL, mythread, NULL);
+        int err = pthread_create(&tid[i], NULL, doWork, NULL);
         if (err) {
             printf("main: pthread_create() failed for thread %d: %s\n", i,
                    strerror(err));

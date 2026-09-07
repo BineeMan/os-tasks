@@ -5,7 +5,7 @@
 #include <string.h>
 #include <unistd.h>
 
-void* mythread(void* arg) {
+void* doWork(void* arg) {
     printf("mythread [%d %d %d]: Hello from mythread!\n", getpid(), getppid(),
            gettid());
     int* val = malloc(sizeof(int));
@@ -18,7 +18,7 @@ int main() {
     int err;
     printf("main [%d %d %d]: Hello from main!\n", getpid(), getppid(),
            gettid());
-    err = pthread_create(&tid, NULL, mythread, NULL);
+    err = pthread_create(&tid, NULL, doWork, NULL);
 
     if (err) {
         printf("main: pthread_create() failed: %s\n", strerror(err));

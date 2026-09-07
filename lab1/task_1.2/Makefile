@@ -4,7 +4,7 @@ BUILD_DIR = build
 
 CC=gcc
 RM=rm
-CFLAGS= -g -Wall
+CFLAGS= -g -Wall -Werror
 LIBS=-lpthread
 INCLUDE_DIR="."
 

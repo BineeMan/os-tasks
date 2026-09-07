@@ -9,7 +9,7 @@
 
 int GlobalVar = 4;
 
-void* mythread(void* arg) {
+void* doWork(void* arg) {
     int local_var = 1;
     static int static_var = 2;
     const int const_var = 3;
@@ -42,7 +42,7 @@ int main() {
     printf("main [%d %d %d]: Hello from main!\n", getpid(), getppid(), gettid());
     
     for (int i = 0; i < 5; i++) {
-        int err = pthread_create(&tid[i], NULL, mythread, (void*)&tid[i]);
+        int err = pthread_create(&tid[i], NULL, doWork, (void*)&tid[i]);
         if (err) {
             printf("main: pthread_create() failed for thread %d: %s\n", i,
                    strerror(err));
