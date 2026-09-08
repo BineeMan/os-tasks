@@ -1,0 +1,7 @@
+ulimit -u
+
+cat /proc/sys/kernel/threads-max
+
+cat /proc/sys/kernel/pid_max
+
+ulimit -u 4096

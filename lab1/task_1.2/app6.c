@@ -6,7 +6,7 @@
 #include <unistd.h>
 
 void* doWork(void* arg) {
-    printf("mythread tid = %ld\n", pthread_self());
+    printf("mythread tid = %ld\n", gettid());
     return NULL;
 }
 

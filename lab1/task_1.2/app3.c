@@ -5,11 +5,15 @@
 #include <string.h>
 #include <unistd.h>
 
+char** str_global;
+
 void* doWork(void* arg) {
     printf("mythread [%d %d %d]: Hello from mythread!\n", getpid(), getppid(),
            gettid());
     char* str = malloc(sizeof(char) * 12);
     strcpy(str, "hello world");
+    str_global = &str;
+    sleep(5);
     return (void*)str;
 }
 
@@ -27,9 +31,12 @@ int main() {
     }
 
     printf("in main create new thread with tid %ld\n", tid);
+    sleep(2);
+    printf("------ str_global = %s\n", *str_global);
 
     void* thread_result;
     err = pthread_join(tid, &thread_result);
+    printf("------ str_global2 = %s\n", *str_global);
 
     if (err) {
         printf("main: pthread_join() failed: %s\n", strerror(err));

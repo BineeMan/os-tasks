@@ -6,8 +6,9 @@
 #include <unistd.h>
 
 void* doWork(void* arg) {
-    printf("mythread tid = %ld\n", pthread_self());
+    printf("mythread tid = %d\n", gettid());
     pthread_detach(pthread_self());
+    //sleep(999);
     return NULL;
 }
 

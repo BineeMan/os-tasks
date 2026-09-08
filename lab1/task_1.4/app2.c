@@ -4,10 +4,11 @@
 #include <unistd.h>
 
 void* doWork(void* arg) {
+    //pthread_setcanceltype(PTHREAD_CANCEL_ASYNCHRONOUS, NULL);
     int i = 0;
     while (1) {
         i++;
-        //pthread_testcancel();
+        pthread_testcancel();
     }
     return NULL;
 }

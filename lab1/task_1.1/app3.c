@@ -42,7 +42,10 @@ int main() {
     printf("main [%d %d %d]: Hello from main!\n", getpid(), getppid(), gettid());
     
     for (int i = 0; i < 5; i++) {
-        int err = pthread_create(&tid[i], NULL, doWork, (void*)&tid[i]);
+        arg_for_thread[i] = &tid[i];
+        int err = pthread_create(&tid[i], NULL, doWork,
+             (void*)arg_for_thread[i]);
+
         if (err) {
             printf("main: pthread_create() failed for thread %d: %s\n", i,
                    strerror(err));
