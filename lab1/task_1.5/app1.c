@@ -1,89 +1,128 @@
 #define _GNU_SOURCE
-
 #include <pthread.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/types.h>
 #include <unistd.h>
 
-void sigintHandler(int signo) {
-    printf("Thread 2 received SIGINT (%d)\n", signo);
-}
+void sigint_handler(int signum) { printf("[Thread 2] SIGINT \n"); }
 
-void* doWorkThread1(void* args) {
+// Поток 1: Блокирует получение всех сигналов
+void* thread1_func(void* arg) {
     sigset_t mask;
+    int err;
+
     sigfillset(&mask);
-    if (pthread_sigmask(SIG_BLOCK, &mask, NULL) != 0) {
-        perror("pthread_sigmask in thread 1\n");
+
+    err = pthread_sigmask(SIG_SETMASK, &mask, NULL);
+    if (err != 0) {
+        printf("[Thread 1] pthread_sigmask: %s\n", strerror(err));
         return NULL;
     }
 
-    for (int i = 0; i < 3; i++) {
-        pthread_kill(pthread_self(), SIGSEGV);
-        printf("Thread 1 blocked all signals\n");
+    printf("[Thread 1] все сигналы заблокированы\n");
+    sleep(999);
+    return NULL;
+}
+
+// Поток 2: Принимает SIGINT с помощью обработчика
+void* thread2_func(void* arg) {
+    sigset_t mask;
+    int err;
+
+    sigemptyset(&mask);
+    sigaddset(&mask, SIGINT);
+
+    err = pthread_sigmask(SIG_UNBLOCK, &mask, NULL);
+    if (err != 0) {
+        printf("[Thread 2] pthread_sigmask: %s\n", strerror(err));
+        return NULL;
     }
 
+    signal(SIGINT, sigint_handler);
+
+    printf("[Thread 2] ожидаем SIGINT\n");
+
+    sleep(999);
     return NULL;
 }
 
-void* doWorkThread2(void* args) {
-    signal(SIGINT, sigintHandler);
-    printf("Thread 2: Waiting for SIGINT (Ctrl+C)\n");
-    return NULL;
-}
-
-void* doWorkThread3(void* args) {
+// Поток 3: Принимает SIGQUIT с помощью функции sigwait()
+void* thread3_func(void* arg) {
     sigset_t mask;
-    
+    int err;
+    int sig;
+
     sigemptyset(&mask);
     sigaddset(&mask, SIGQUIT);
-    
-    if (pthread_sigmask(SIG_BLOCK, &mask, NULL) != 0) {
-        perror("pthread_sigmask in thread 3\n");
+    pthread_sigmask(SIG_BLOCK, &mask, NULL);
+
+    printf("[Thread 3] Запущен (ожидает SIGQUIT (Ctrl+z)).\n");
+
+    err = sigwait(&mask, &sig);
+    if (err != 0) {
+        printf("[Thread 3] sigwait: %s\n", strerror(err));
         return NULL;
     }
-    printf("Thread 3: Waiting for SIGQUIT (Ctrl+\\)\n");
-    
-    while (1) {
-        int signo;
-        if (sigwait(&mask, &signo) != 0) {
-            perror("sigwait");
-            return NULL;
-        }
-        if (signo == SIGQUIT) {
-            printf("Thread 3 received SIGQUIT\n");
-        }
-    }
+
+    printf("[Thread 3] Получен сигнал SIGQUIT (%d) через sigwait()!\n", sig);
+
     return NULL;
 }
 
 int main() {
-    pthread_t tid_1, tid_2, tid_3;
+    pthread_t t1, t2, t3;
+    sigset_t main_mask;
+    int err;
 
-    if (pthread_create(&tid_1, NULL, doWorkThread1, NULL) != 0) {
-        perror("pthread_create");
+    sigemptyset(&main_mask);
+    sigaddset(&main_mask, SIGINT);
+    sigaddset(&main_mask, SIGQUIT);
+
+    err = pthread_sigmask(SIG_BLOCK, &main_mask, NULL);
+    if (err != 0) {
+        printf("main: pthread_sigmask: %s\n", strerror(err));
         return -1;
     }
 
-    if (pthread_create(&tid_2, NULL, doWorkThread2, NULL) != 0) {
-        perror("pthread_create");
+    err = pthread_create(&t1, NULL, thread1_func, NULL);
+    if (err != 0) {
+        printf("main: pthread_create t1: %s\n", strerror(err));
         return -1;
     }
 
-    if (pthread_create(&tid_3, NULL, doWorkThread3, NULL) != 0) {
-        perror("pthread_create");
+    err = pthread_create(&t2, NULL, thread2_func, NULL);
+    if (err != 0) {
+        printf("main: pthread_create t2: %s\n", strerror(err));
         return -1;
     }
 
-    pthread_join(tid_1, NULL);
-    pthread_join(tid_2, NULL);
+    err = pthread_create(&t3, NULL, thread3_func, NULL);
+    if (err != 0) {
+        printf("main: pthread_create t3: %s\n", strerror(err));
+        return -1;
+    }
 
-    printf("Main: Sending SIGQUIT to thread3...\n");
-    pthread_kill(tid_3, SIGQUIT);
-    pthread_kill(tid_3, SIGQUIT);
+    printf("Main thread (PID: %d).\n", getpid());
 
-    pthread_join(tid_3, NULL);
+    err = pthread_join(t1, NULL);
+    if (err != 0) {
+        printf("main: pthread_join t1: %s\n", strerror(err));
+        return -1;
+    }
+
+    err = pthread_join(t2, NULL);
+    if (err != 0) {
+        printf("main: pthread_join t2: %s\n", strerror(err));
+        return -1;
+    }
+
+    err = pthread_join(t3, NULL);
+    if (err != 0) {
+        printf("main: pthread_join t3: %s\n", strerror(err));
+        return -1;
+    }
+
     return 0;
 }

@@ -6,9 +6,8 @@
 #include <unistd.h>
 
 void* doWork(void* arg) {
-    printf("mythread tid = %d\n", gettid());
-    pthread_detach(pthread_self());
-    //sleep(999);
+    //printf("mythread tid = %d\n", gettid());
+    //sleep(1);
     return NULL;
 }
 
@@ -16,12 +15,15 @@ int main() {
     pthread_t tid;
     int err;
 
+    int i = 0;
     while (1) {
         err = pthread_create(&tid, NULL, doWork, NULL);
         if (err) {
-            printf("main: pthread_create() failed: %s\n", strerror(err));
+            printf("%s", strerror(err));
+            printf("%d\n", i);
             return -1;
         }
+        i++;
     }
     return 0;
 }

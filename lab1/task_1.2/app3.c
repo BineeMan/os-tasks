@@ -20,7 +20,7 @@ void* doWork(void* arg) {
 int main() {
     pthread_t tid;
     int err;
-    
+
     printf("main [%d %d %d]: Hello from main!\n", getpid(), getppid(),
            gettid());
     err = pthread_create(&tid, NULL, doWork, NULL);

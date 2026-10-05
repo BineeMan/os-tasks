@@ -8,7 +8,7 @@ void* doWork(void* arg) {
     int i = 0;
     while (1) {
         i++;
-        pthread_testcancel();
+        //pthread_testcancel();
     }
     return NULL;
 }

@@ -20,7 +20,7 @@ int main() {
     if (pthread_cancel(thread) != 0) {
         printf("pthread_cancel");
     }
-
+    
     if (pthread_join(thread, NULL) != 0) {
         printf("pthread_join");
     }

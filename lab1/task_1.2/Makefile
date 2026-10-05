@@ -31,6 +31,13 @@ app5: app5.c
 app6: app6.c
 	$(CC) $(CFLAGS) -o $(BUILD_DIR)/$@ $^
 
+app7: app7.c
+	$(CC) $(CFLAGS) -o $(BUILD_DIR)/$@ $^
+
+app8: app8.c
+	$(CC) $(CFLAGS) -o $(BUILD_DIR)/$@ $^
+
+
 
 ${TARGET}: ${SRCS}
 	${CC} ${CFLAGS} -I${INCLUDE_DIR} ${SRCS} ${LIBS} -o ${TARGET}
@@ -53,6 +60,11 @@ run5: app5
 run6: app6
 	./$(BUILD_DIR)/app6
 
+run7: app7
+	./$(BUILD_DIR)/app7
+
+run8: app8
+	./$(BUILD_DIR)/app8
 
 clean:
 	${RM} -f $(BUILD_DIR)/* ${TARGET}

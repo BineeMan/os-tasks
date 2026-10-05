@@ -14,9 +14,11 @@ void* doWork(void* arg) {
     static int static_var = 2;
     const int const_var = 3;
 
-    printf("mythread [%d %d %d]: Hello from mythread!\n", getpid(), getppid(),
-           gettid());
+    printf("mythread [%d %d %d %ld]: Hello from mythread!\n", getpid(), getppid(),
+           gettid(), pthread_self());
+
     pthread_t thread_id = pthread_self();
+
     if (pthread_equal(*(pthread_t*)arg, thread_id)) {
         printf("pthread_self() == thread ID\n");
     } else {
@@ -43,12 +45,13 @@ int main() {
     
     for (int i = 0; i < 5; i++) {
         arg_for_thread[i] = &tid[i];
-        int err = pthread_create(&tid[i], NULL, doWork,
-             (void*)arg_for_thread[i]);
-
+        //int err = pthread_create(&tid[i], NULL, doWork, (void*)&tid[i]);
+        int err = pthread_create(&tid[i], NULL, doWork, (void*)arg_for_thread[i]);
+        
+        printf("tid[%d] = %p\n", i, (void*)tid[i]);
+        printf("%ld %ld\n", sizeof(unsigned long int), sizeof(void*));
         if (err) {
-            printf("main: pthread_create() failed for thread %d: %s\n", i,
-                   strerror(err));
+            printf(strerror(err));
             return -1;
         }
     }
