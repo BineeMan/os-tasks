@@ -6,8 +6,8 @@
 #include <unistd.h>
 
 void* doWork(void* arg) {
-    // printf("mythread tid = %d\n", gettid());
-    printf("mythread tid = %ld\n", pthread_self());
+    printf("mythread tid = %d\n", gettid());
+    // printf("mythread tid = %ld\n", pthread_self());
     return NULL;
 }
 
@@ -37,7 +37,7 @@ int main() {
     
     err = pthread_join(tid, NULL);
     if (err != 0) {
-        printf("main: pthread_create() failed: %s\n", strerror(err));
+        printf("main: pthread_join() failed: %s\n", strerror(err));
         return -1;
     }
 

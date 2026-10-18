@@ -8,7 +8,7 @@
 void* doWork(void* arg) {
     // printf("mythread tid = %d\n", gettid());
     //printf("mythread tid = %d\n", gettid());
-    //sleep(1);
+    sleep(1);
     return NULL;
 }
 

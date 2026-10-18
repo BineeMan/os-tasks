@@ -6,7 +6,9 @@
 #include <string.h>
 #include <unistd.h>
 
-void sigint_handler(int signum) { printf("[Thread 2] SIGINT \n"); }
+void sigint_handler(int signum) { 
+    printf("[Thread 2] SIGINT %d\n", gettid()); 
+}
 
 // Поток 1: Блокирует получение всех сигналов
 void* thread1_func(void* arg) {
@@ -21,7 +23,7 @@ void* thread1_func(void* arg) {
         return NULL;
     }
 
-    printf("[Thread 1] все сигналы заблокированы\n");
+    printf("[Thread 1] все сигналы заблокированы %d \n", gettid());
     sleep(999);
     return NULL;
 }
@@ -41,10 +43,12 @@ void* thread2_func(void* arg) {
     }
 
     signal(SIGINT, sigint_handler);
+    
 
-    printf("[Thread 2] ожидаем SIGINT\n");
-
-    sleep(999);
+    printf("[Thread 2] ожидаем SIGINT %d \n", gettid());
+    while(1){
+        sleep(999);
+    }
     return NULL;
 }
 
@@ -58,15 +62,17 @@ void* thread3_func(void* arg) {
     sigaddset(&mask, SIGQUIT);
     pthread_sigmask(SIG_BLOCK, &mask, NULL);
 
-    printf("[Thread 3] Запущен (ожидает SIGQUIT (Ctrl+z)).\n");
+    printf("[Thread 3] Запущен (ожидает SIGQUIT (Ctrl+z)) %d.\n", gettid());
 
-    err = sigwait(&mask, &sig);
-    if (err != 0) {
-        printf("[Thread 3] sigwait: %s\n", strerror(err));
-        return NULL;
+    while (1) {
+        err = sigwait(&mask, &sig);
+        if (err != 0) {
+            printf("[Thread 3] sigwait: %s\n", strerror(err));
+            return NULL;
+        }
     }
 
-    printf("[Thread 3] Получен сигнал SIGQUIT (%d) через sigwait()!\n", sig);
+    printf("[Thread 3] Получен сигнал SIGQUIT (%d) через sigwait() !, %d \n", sig, gettid());
 
     return NULL;
 }
@@ -76,6 +82,7 @@ int main() {
     sigset_t main_mask;
     int err;
 
+    printf("Main tid %d\n", gettid());
     sigemptyset(&main_mask);
     sigaddset(&main_mask, SIGINT);
     sigaddset(&main_mask, SIGQUIT);

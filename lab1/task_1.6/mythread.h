@@ -10,7 +10,7 @@ typedef struct {
     start_routine_t start_routine;
     void* arg;
     void* return_value;
-    volatile bool is_exited;
+    int is_working;
     void* stack_ptr;
     size_t stack_size;
 } mythread_struct_t;

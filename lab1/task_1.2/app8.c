@@ -8,7 +8,7 @@
 void* doWork(void* arg) {
     // printf("mythread tid = %d\n", gettid());
     pthread_detach(pthread_self());
-    printf("mythread tid = %ld\n", pthread_self());
+    printf("mythread tid = %d\n", gettid());
     sleep(5);
     return NULL;
 }
@@ -28,9 +28,5 @@ int main() {
         printf("main: pthread_join() failed: %s\n", strerror(err));
         return -1;
     }
-
     return 0;
-
 }
-
-// main: pthread_create() failed: Resource temporarily unavailable

@@ -1,3 +1,4 @@
+#define _GNU_SOURCE
 #include "mythread.h"
 #include <errno.h>
 #include <fcntl.h>
@@ -8,6 +9,8 @@
 #include <sys/mman.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include <linux/futex.h>
+#include <sys/syscall.h>
 
 #define PAGE_SIZE_BYTES 4096
 #define STACK_SIZE_BYTES (PAGE_SIZE_BYTES * 8)
@@ -15,10 +18,15 @@
 
 static int thread_count = 0;
 
+static long futex(int *uaddr, int futex_op, int val,
+                      const struct timespec *timeout, int *uaddr2, int val3) {
+    return syscall(SYS_futex, uaddr, futex_op, val, timeout, uaddr2, val3);
+}
+
 int mythread_startup(void* arg) {
     mythread_struct_t* mythread = (mythread_struct_t*)arg;
     mythread->return_value = mythread->start_routine(mythread->arg);
-    mythread->is_exited = true;
+
     return 0;
 }
 
@@ -32,7 +40,9 @@ int create_stack(void** stack_ptr, size_t size) {
     }
     if (mprotect(*stack_ptr, GUARD_PAGE, PROT_NONE) == -1) {
         printf("create_stack: failed mprotect: %s\n", strerror(errno));
-        munmap(*stack_ptr, total_size);
+        if (munmap(*stack_ptr, total_size) == -1) {
+            printf("create_stack: failed munmap: %s\n", strerror(errno));
+        }
         return -1;
     }
     //memset((char*)*stack_ptr + GUARD_PAGE, 0x7f, size);
@@ -54,13 +64,16 @@ int mythread_create(mythread_t* thread, start_routine_t start_routine,
         (mythread_struct_t*)malloc(sizeof(mythread_struct_t));
     if (!mythread) {
         printf("mythread_create: malloc failed\n");
-        munmap(thread_stack, STACK_SIZE_BYTES + GUARD_PAGE);
+        if (munmap(thread_stack, STACK_SIZE_BYTES + GUARD_PAGE) == -1) {
+            printf("mythread_create: failed munmap: %s\n", strerror(errno));
+        }
+        return -1;
     }
 
-    mythread->thread_id = thread_count++;
+    mythread->thread_id = __atomic_fetch_add(&thread_count, 1, __ATOMIC_RELAXED);
     mythread->start_routine = start_routine;
     mythread->arg = arg;
-    mythread->is_exited = false;
+    mythread->is_working = 1;
     mythread->return_value = NULL;
     mythread->stack_ptr = thread_stack;
     mythread->stack_size = STACK_SIZE_BYTES + GUARD_PAGE;
@@ -70,13 +83,18 @@ int mythread_create(mythread_t* thread, start_routine_t start_routine,
 
     int child_pid =
         clone(mythread_startup, stack_top_address,
-              CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD,
-              (void*)mythread);
+              CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD | CLONE_CHILD_CLEARTID,
+              (void*)mythread,
+                NULL, 
+                NULL,
+                &mythread->is_working);
 
     if (child_pid == -1) {
         printf("mythread_create: clone failed: %s\n", strerror(errno));
         free(mythread);
-        munmap(thread_stack, STACK_SIZE_BYTES + GUARD_PAGE);
+        if (munmap(thread_stack, STACK_SIZE_BYTES + GUARD_PAGE) == -1) {
+            printf("mythread_create: failed munmap: %s\n", strerror(errno));
+        }
         return -1;
     }
     *thread = mythread;
@@ -85,16 +103,21 @@ int mythread_create(mythread_t* thread, start_routine_t start_routine,
 
 int mythread_join(mythread_t thread, void** return_value) {
     mythread_struct_t* mythread = thread;
-    while (!mythread->is_exited) {
-        usleep(1000);
+    while (__atomic_load_n(&mythread->is_working, __ATOMIC_ACQUIRE) != 0) {
+        futex(&mythread->is_working, FUTEX_WAIT, 1, NULL, NULL, 0);
     }
     if (return_value) {
         *return_value = mythread->return_value;
     }
+
     //usleep(500);
+
     if (mythread->stack_ptr) {
-        munmap(mythread->stack_ptr, mythread->stack_size);
+        if (munmap(mythread->stack_ptr, mythread->stack_size) == -1) {
+            printf("mythread_join: failed munmap: %s\n", strerror(errno));
+        }
     }
+    
     free(mythread);
     return 0;
 }
