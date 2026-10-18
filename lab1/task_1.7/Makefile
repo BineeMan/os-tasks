@@ -1,10 +1,10 @@
-TARGET = mythread-example
-SRCS = main.c mythread.c
+TARGET = uthread-example
+SRCS = main.c uthread.c
 BUILD_DIR = build
 
 CC=gcc
 RM=rm
-CFLAGS= -g -Wall -Werror
+CFLAGS= -g -Wall -Werror -Wextra
 LIBS=-lpthread
 INCLUDE_DIR="."
 
@@ -13,7 +13,7 @@ $(BUILD_DIR):
 
 all: ${TARGET}
 
-${TARGET}: ${SRCS} mythread.h
+${TARGET}: ${SRCS} uthread.h
 	${CC} ${CFLAGS} -I${INCLUDE_DIR} ${SRCS} ${LIBS} -o ${TARGET}
 
 run: ${TARGET}

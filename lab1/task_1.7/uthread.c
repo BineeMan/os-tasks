@@ -1,57 +1,117 @@
 #define _GNU_SOURCE
 #include "uthread.h"
+#include "assert.h"
 
-typedef enum {
-    UTHREAD_FREE,
-    UTHREAD_READY,
-    UTHREAD_RUNNING,
-    UTHREAD_FINISHED
-} uthread_state_t;
+typedef struct node {
+    uthread_t* uthread;
+    struct node* next;
+} node_t;
 
-static void uthread_runner(void* (*start_routine)(void*), void* arg) {
-    start_routine(arg);
-    // По завершении функции помечаем поток готовым к утилизации
-    // В полноценном планировщике здесь вызывается uthread_exit() /
-    // uthread_yield()
+typedef struct {
+    node_t* head;
+    node_t* tail;
+} queue_t;
+
+static void queue_push(queue_t* q, uthread_t* uthread) {
+    node_t* new_node = (node_t*)malloc(sizeof(node_t));
+    new_node->uthread = uthread;
+    new_node->next = NULL;
+    if (q->tail) {
+        q->tail->next = new_node;
+    } else {
+        q->head = new_node;
+    }
+    q->tail = new_node;
 }
 
-/**
- * Создает пользовательский поток.
- *
- * @param thread        Указатель или дескриптор потока
- * @param start_routine Функция, исполняемая в потоке
- * @param arg           Аргумент, передаваемый в start_routine
- * @return              0 при успехе, -1 при ошибке (например, нехватка памяти)
- */
-int uthread_create(uthread_t* thread, start_routine_t start_routine, void* arg) {
-    if (!thread || !start_routine) {
+static uthread_t* queue_pop(queue_t* q) {
+    if (!q->head) {
+        return NULL;
+    }
+    node_t* temp = q->head;
+    uthread_t* uthread = temp->uthread;
+    q->head = q->head->next;
+    if (!q->head)
+        q->tail = NULL;
+    free(temp);
+    return uthread;
+}
+
+static int queue_is_empty(queue_t* q) { return q->head == NULL; }
+
+static ucontext_t scheduler_context;
+static uthread_t* current_uthread = NULL;
+static queue_t uthread_queue = {NULL, NULL};
+
+static void uthread_job(void* (*start_routine)(void*), void* arg) {
+    start_routine(arg);
+    current_uthread->state = UTHREAD_FINISHED;
+    setcontext(&scheduler_context);
+}
+
+int uthread_create(uthread_t* uthread, start_routine_t start_routine,
+                   void* arg) {
+    if (!uthread || !start_routine) {
         return -1;
     }
 
-    // 1. Инициализация контекста
-    if (getcontext(&thread->context) == -1) {
+    if (getcontext(&uthread->context) == -1) {
         return -1;
     }
 
-    // 2. Выделение памяти под стек пользователя
-    thread->stack = malloc(STACK_SIZE);
-    if (!thread->stack) {
-        return -1; // Нехватка памяти
+    uthread->stack = malloc(STACK_SIZE);
+    if (!uthread->stack) {
+        return -1;
     }
 
-    // 3. Настройка параметров стека в контексте
-    thread->context.uc_stack.ss_sp = thread->stack;
-    thread->context.uc_stack.ss_size = STACK_SIZE;
-    thread->context.uc_stack.ss_flags = 0;
-    thread->context.uc_link = NULL; // Контекст, куда вернуться по завершении
-                                    // (или обработать в runner)
+    uthread->context.uc_stack.ss_sp = uthread->stack;
+    uthread->context.uc_stack.ss_size = STACK_SIZE;
+    uthread->context.uc_stack.ss_flags = 0;
+    uthread->context.uc_link = NULL;
 
-    // 4. Формирование контекста выполнения
-    // makecontext принимает указатель на функцию и количество аргументов
-    makecontext(&thread->context, (void (*)(void))uthread_runner, 2,
+    makecontext(&uthread->context, (void (*)(void))uthread_job, 2,
                 start_routine, arg);
+    uthread->state = UTHREAD_READY;
 
-    thread->state = UTHREAD_READY;
+    queue_push(&uthread_queue, uthread);
 
     return 0;
+}
+
+void uthread_yield() {
+    assert(current_uthread);
+    current_uthread->state = UTHREAD_READY;
+    swapcontext(&current_uthread->context, &scheduler_context);
+}
+
+void uthread_run() {
+    while (!queue_is_empty(&uthread_queue)) {
+        current_uthread = queue_pop(&uthread_queue);
+        if (current_uthread->state == UTHREAD_CANCELLED) {
+            free(current_uthread->stack);
+            continue;
+        }
+        assert(current_uthread);
+        current_uthread->state = UTHREAD_RUNNING;
+        swapcontext(&scheduler_context, &current_uthread->context);
+
+        if (current_uthread->state == UTHREAD_FINISHED) {
+            free(current_uthread->stack);
+        } else {
+            queue_push(&uthread_queue, current_uthread);
+            current_uthread = NULL;
+        }
+    }
+}
+
+void uthread_cancel(uthread_t* uthread) {
+    assert(uthread);
+    assert(uthread->state != UTHREAD_FINISHED);
+    if (uthread == current_uthread) {
+        uthread->state = UTHREAD_FINISHED;
+        setcontext(&scheduler_context);
+    }
+    else {
+        uthread->state = UTHREAD_CANCELLED;
+    }
 }
