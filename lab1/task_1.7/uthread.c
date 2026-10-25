@@ -37,7 +37,9 @@ static uthread_t* queue_pop(queue_t* q) {
     return uthread;
 }
 
-static int queue_is_empty(queue_t* q) { return q->head == NULL; }
+static int queue_is_empty(queue_t* q) { 
+    return q->head == NULL; 
+}
 
 static ucontext_t scheduler_context;
 static uthread_t* current_uthread = NULL;

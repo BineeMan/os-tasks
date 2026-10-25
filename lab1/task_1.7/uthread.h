@@ -21,7 +21,7 @@ typedef struct uthread {
     uthread_state_t state;
 } uthread_t;
 
-int uthread_create(uthread_t *thread, start_routine_t start_routine, void *arg);
+int uthread_create(uthread_t* thread, start_routine_t start_routine, void* arg);
 
 void uthread_yield();
 

@@ -6,9 +6,7 @@
 #include <string.h>
 #include <unistd.h>
 
-void sigint_handler(int signum) { 
-    printf("[Thread 2] SIGINT %d\n", gettid()); 
-}
+void sigint_handler(int signum) { printf("[Thread 2] SIGINT %d\n", gettid()); }
 
 // Поток 1: Блокирует получение всех сигналов
 void* thread1_func(void* arg) {
@@ -43,10 +41,9 @@ void* thread2_func(void* arg) {
     }
 
     signal(SIGINT, sigint_handler);
-    
 
     printf("[Thread 2] ожидаем SIGINT %d \n", gettid());
-    while(1){
+    while (1) {
         sleep(999);
     }
     return NULL;
@@ -70,10 +67,9 @@ void* thread3_func(void* arg) {
             printf("[Thread 3] sigwait: %s\n", strerror(err));
             return NULL;
         }
+
+        printf("[Thread 3] Получен сигнал %d, TID %d\n", sig, gettid());
     }
-
-    printf("[Thread 3] Получен сигнал SIGQUIT (%d) через sigwait() !, %d \n", sig, gettid());
-
     return NULL;
 }
 
@@ -82,11 +78,11 @@ int main() {
     sigset_t main_mask;
     int err;
 
-    printf("Main tid %d\n", gettid());
+    printf("Main tid %d\n", getpid());
     sigemptyset(&main_mask);
     sigaddset(&main_mask, SIGINT);
     sigaddset(&main_mask, SIGQUIT);
-
+    sigaddset(&main_mask, SIGUSR1);
     err = pthread_sigmask(SIG_BLOCK, &main_mask, NULL);
     if (err != 0) {
         printf("main: pthread_sigmask: %s\n", strerror(err));
