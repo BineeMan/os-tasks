@@ -1,6 +1,8 @@
-TARGET = thread-example
-SRCS = thread.c
-BUILD_DIR = build
+TARGET_1 = queue-example
+SRCS_1 = queue.c queue-example.c
+
+TARGET_2 = queue-threads
+SRCS_2 = queue.c queue-threads.c
 
 CC=gcc
 RM=rm
@@ -8,51 +10,16 @@ CFLAGS= -g -Wall
 LIBS=-lpthread
 INCLUDE_DIR="."
 
-$(BUILD_DIR):
-	mkdir -p $(BUILD_DIR)
+all: ${TARGET_1} ${TARGET_2}
 
-all: ${TARGET}
+${TARGET_1}: queue.h ${SRCS_1}
+	${CC} ${CFLAGS} -I${INCLUDE_DIR} ${SRCS_1} ${LIBS} -o ${TARGET_1}
 
-app1: app1.c
-	$(CC) $(CFLAGS) -o $(BUILD_DIR)/$@ $^
-
-app2: app2.c
-	$(CC) $(CFLAGS) -o $(BUILD_DIR)/$@ $^
-
-app3: app3.c
-	$(CC) $(CFLAGS) -o $(BUILD_DIR)/$@ $^
-
-app4: app4.c
-	$(CC) $(CFLAGS) -o $(BUILD_DIR)/$@ $^
-
-app5: app5.c
-	$(CC) $(CFLAGS) -o $(BUILD_DIR)/$@ $^
-
-app6: app6.c
-	$(CC) $(CFLAGS) -o $(BUILD_DIR)/$@ $^
-
-
-${TARGET}: ${SRCS}
-	${CC} ${CFLAGS} -I${INCLUDE_DIR} ${SRCS} ${LIBS} -o ${TARGET}
-
-run1: app1
-	./$(BUILD_DIR)/app1
-
-run2: app2
-	./$(BUILD_DIR)/app2
-
-run3: app3
-	./$(BUILD_DIR)/app3
-
-run4: app4
-	./$(BUILD_DIR)/app4
-
-run5: app5
-	./$(BUILD_DIR)/app5
-
-run6: app6
-	./$(BUILD_DIR)/app6
-
+${TARGET_2}: queue.h ${SRCS_2}
+	${CC} ${CFLAGS} -I${INCLUDE_DIR} ${SRCS_2} ${LIBS} -o ${TARGET_2}
 
 clean:
-	${RM} -f $(BUILD_DIR)/* ${TARGET}
+	${RM} -f *.o ${TARGET_1} ${TARGET_2}
+
+run: ${TARGET_1}
+	./${TARGET_1}

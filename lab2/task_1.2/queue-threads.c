@@ -67,6 +67,7 @@ void* writer(void* arg) {
         if (!ok)
             continue;
         i++;
+        usleep(1);
     }
 
     return NULL;
@@ -80,7 +81,7 @@ int main() {
 
     printf("main [%d %d %d]\n", getpid(), getppid(), gettid());
 
-    q = queue_init(100000);
+    q = queue_init(10000);
 
     err = pthread_create(&tid1, NULL, reader, q);
     if (err) {

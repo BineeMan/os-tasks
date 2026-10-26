@@ -1,0 +1,2 @@
+time timeout 10s ./queue-threads
+pidstat -t -u 1 -p $(pgrep queue-threads)
