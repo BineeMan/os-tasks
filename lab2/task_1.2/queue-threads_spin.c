@@ -10,7 +10,10 @@
 #include <pthread.h>
 #include <sched.h>
 
-#include "queue.h"
+#include "queue_spin.h"
+// #include "queue_mutex.h"
+// #include "queue_cond.h"
+// #include "queue_sem.h"
 
 #define RED "\033[41m"
 #define NOCOLOR "\033[0m"

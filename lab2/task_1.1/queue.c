@@ -3,6 +3,7 @@
 #include <pthread.h>
 
 #include "queue.h"
+#include "queue.h"
 
 void* qmonitor(void* arg) {
     queue_t* q = (queue_t*)arg;
@@ -35,7 +36,7 @@ queue_t* queue_init(int max_count) {
     q->add_count = q->get_count = 0;
 
     err = pthread_create(&q->qmonitor_tid, NULL, qmonitor, q);
-    if (err) {
+    if (err != 0) {
         printf("queue_init: pthread_create() failed: %s\n", strerror(err));
         abort();
     }
@@ -44,8 +45,17 @@ queue_t* queue_init(int max_count) {
 }
 
 void queue_destroy(queue_t* q) {
-    pthread_cancel(q->qmonitor_tid);
-    pthread_join(q->qmonitor_tid, NULL);
+    int err;
+
+    err = pthread_cancel(q->qmonitor_tid);
+    if (err != 0) {
+        printf("queue_destroy: pthread_cancel() failed: %s\n", strerror(err));
+    }
+
+    err = pthread_join(q->qmonitor_tid, NULL);
+    if (err != 0) {
+        printf("queue_destroy: pthread_join() failed: %s\n", strerror(err));
+    }
 
     qnode_t* node = q->first;
     while (node != NULL) {
@@ -91,8 +101,9 @@ int queue_get(queue_t* q, int* val) {
 
     assert(q->count >= 0);
 
-    if (q->count == 0)
+    if (q->count == 0) {
         return 0;
+    }
 
     qnode_t* tmp = q->first;
 

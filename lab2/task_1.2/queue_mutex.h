@@ -11,10 +11,6 @@
 #include <pthread.h>
 #include <semaphore.h>
 
-//#define USE_SPINLOCK
-//#define USE_MUTEX
-//#define USE_COND
-#define USE_SEM
 typedef struct _QueueNode {
 	int val;
 	struct _QueueNode *next;
@@ -35,19 +31,7 @@ typedef struct _Queue {
 	long add_count;
 	long get_count;
 
-#if defined(USE_SPINLOCK)
-    pthread_spinlock_t lock;
-#elif defined(USE_MUTEX)
     pthread_mutex_t lock;
-#elif defined(USE_COND)
-    pthread_mutex_t lock;
-    pthread_cond_t cond_read;
-    pthread_cond_t cond_write;
-#elif defined(USE_SEM)
-    pthread_mutex_t lock;
-    sem_t sem_free;
-    sem_t sem_busy;
-#endif
 
 } queue_t;
 
