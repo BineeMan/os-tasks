@@ -1,21 +1,22 @@
 #pragma once
 #include "pthread.h"
 
+#define STR_SIZE 100
+
 typedef struct _Node {
-    char value[100];
+    char value[STR_SIZE];
     struct _Node* next;
-    pthread_mutex_t sync;
+    pthread_mutex_t mutex;
 } Node;
 
 
 typedef struct _List {
     Node* first;
+    int size;
 } List;
 
 List* list_init();
 
-void append_list(List* list, char value[]);
+void list_push_front(List* list, char value[]);
 
-void destroy_list(List* list);
-
-
+void list_destroy(List* list);

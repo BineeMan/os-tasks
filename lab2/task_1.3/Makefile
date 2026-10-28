@@ -11,7 +11,7 @@ OBJS = $(addprefix build/, $(SRCS:.c=.o))
 HEADERS = queue.h
 
 CC = gcc
-CFLAGS = -g -Wall
+CFLAGS = -g -Wall -Werror
 LIBS = -lpthread
 BUILD_DIR = build
 
