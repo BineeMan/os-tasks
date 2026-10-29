@@ -6,8 +6,9 @@
 List* list_init() { 
     List* list = malloc(sizeof(List));
     assert(list);
-
     list->first = NULL;
+    int err = pthread_mutex_init(&list->mutex_head, NULL);
+    assert(err == 0);
     return list;
 }
 

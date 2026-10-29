@@ -12,6 +12,7 @@ typedef struct _Node {
 
 typedef struct _List {
     Node* first;
+    pthread_mutex_t mutex_head;
     int size;
 } List;
 
