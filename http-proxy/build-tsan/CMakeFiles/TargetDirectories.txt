@@ -1,3 +1,0 @@
-/home/george/repositories/os-tasks/http-proxy/build-tsan/CMakeFiles/http_proxy.dir
-/home/george/repositories/os-tasks/http-proxy/build-tsan/CMakeFiles/edit_cache.dir
-/home/george/repositories/os-tasks/http-proxy/build-tsan/CMakeFiles/rebuild_cache.dir

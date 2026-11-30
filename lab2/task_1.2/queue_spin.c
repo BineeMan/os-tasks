@@ -36,6 +36,9 @@ queue_t* queue_init(int max_count) {
         free(q);
         abort();
     }
+    printf("asd\n");
+    pthread_create(&q->qmonitor_tid, NULL, qmonitor, q);
+
     return q;
 }
 

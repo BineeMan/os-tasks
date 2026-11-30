@@ -141,4 +141,4 @@ std::optional<Config> Config::parseArgs(int argc, char* argv[]) {
     return cfg;
 }
 
-} // namespace proxy::core
+}

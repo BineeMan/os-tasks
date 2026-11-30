@@ -1,7 +1,0 @@
-{
-	"InstallScripts" : 
-	[
-		"/home/george/repositories/os-tasks/http-proxy/build/cmake_install.cmake"
-	],
-	"Parallel" : false
-}

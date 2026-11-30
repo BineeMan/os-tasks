@@ -5,6 +5,7 @@
 #include <assert.h>
 #include <pthread.h>
 #include <stdatomic.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -12,7 +13,7 @@
 #include <unistd.h>
 
 static const int LIST_SIZE = 1000;
-static const unsigned int RUN_SECONDS = 5;
+static const unsigned int RUN_SECONDS = 10;
 
 static List* list;
 static atomic_int running = 1;
@@ -33,6 +34,18 @@ atomic_int thread4_swaps_count = 0;
 atomic_int thread5_swaps_count = 0;
 atomic_int thread6_swaps_count = 0;
 
+typedef enum { COMPARE_ASC, COMPARE_DESC, COMPARE_EQ } CompareMode;
+
+typedef struct {
+    CompareMode mode;
+    atomic_int* iterations;
+    atomic_int* pairs;
+} CompareArgs;
+
+typedef struct {
+    atomic_int* iterations;
+    atomic_int* swaps;
+} ShuffleArgs;
 
 void fill_list(List* list, int count) {
     char buff[STR_SIZE];
@@ -49,8 +62,20 @@ void fill_list(List* list, int count) {
     }
 }
 
-void* job1(void* arg) {
-    (void)arg;
+static int compare_matches(CompareMode mode, size_t prev_len, size_t cur_len) {
+    switch (mode) {
+    case COMPARE_ASC:
+        return prev_len < cur_len;
+    case COMPARE_DESC:
+        return prev_len > cur_len;
+    case COMPARE_EQ:
+        return prev_len == cur_len;
+    }
+    return 0;
+}
+
+void* job_compare(void* arg) {
+    CompareArgs* compare_arg = (CompareArgs*)arg;
 
     while (atomic_load(&running)) {
         pthread_mutex_lock(&list->mutex_head);
@@ -61,139 +86,62 @@ void* job1(void* arg) {
         pthread_mutex_lock(&prev->mutex);
         pthread_mutex_unlock(&list->mutex_head);
 
-        Node* cur = prev->next;
+        Node* current = prev->next;
         int count = 0;
 
-        while (cur != NULL) {
-            pthread_mutex_lock(&cur->mutex);
+        while (current != NULL) {
+            pthread_mutex_lock(&current->mutex);
 
-            if (strlen(prev->value) < strlen(cur->value)) {
+            if (compare_matches(compare_arg->mode, strlen(prev->value),
+                                strlen(current->value))) {
                 count++;
             }
 
             pthread_mutex_unlock(&prev->mutex);
 
-            prev = cur;
-            cur = cur->next;
+            prev = current;
+            current = current->next;
         }
 
         pthread_mutex_unlock(&prev->mutex);
 
-        atomic_store(&thread1_pairs_count, count);
-        atomic_fetch_add(&thread1_iterations_count, 1);
+        atomic_store(compare_arg->pairs, count);
+        atomic_fetch_add(compare_arg->iterations, 1);
     }
 
     return NULL;
 }
 
-void* job2(void* arg) {
-    (void)arg;
-
-    while (atomic_load(&running)) {
-        pthread_mutex_lock(&list->mutex_head);
-
-        Node* prev = list->first;
-        assert(prev != NULL);
-
-        pthread_mutex_lock(&prev->mutex);
-        pthread_mutex_unlock(&list->mutex_head);
-
-        Node* cur = prev->next;
-        int count = 0;
-
-        while (cur != NULL) {
-            pthread_mutex_lock(&cur->mutex);
-
-            if (strlen(prev->value) > strlen(cur->value)) {
-                count++;
-            }
-
-            pthread_mutex_unlock(&prev->mutex);
-
-            prev = cur;
-            cur = cur->next;
-        }
-
-        pthread_mutex_unlock(&prev->mutex);
-
-        atomic_store(&thread2_pairs_count, count);
-        atomic_fetch_add(&thread2_iterations_count, 1);
-    }
-
-    return NULL;
-}
-
-void* job3(void* arg) {
-    (void)arg;
-
-    while (atomic_load(&running)) {
-        pthread_mutex_lock(&list->mutex_head);
-
-        Node* prev = list->first;
-        assert(prev != NULL);
-
-        pthread_mutex_lock(&prev->mutex);
-        pthread_mutex_unlock(&list->mutex_head);
-
-        Node* cur = prev->next;
-        int count = 0;
-
-        while (cur != NULL) {
-            pthread_mutex_lock(&cur->mutex);
-
-            if (strlen(prev->value) == strlen(cur->value)) {
-                count++;
-            }
-
-            pthread_mutex_unlock(&prev->mutex);
-
-            prev = cur;
-            cur = cur->next;
-        }
-
-        pthread_mutex_unlock(&prev->mutex);
-
-        atomic_store(&thread3_pairs_count, count);
-        atomic_fetch_add(&thread3_iterations_count, 1);
-    }
-
-    return NULL;
-}
-
-void* job4(void* arg) {
-    (void)arg;
-
-    unsigned int seed = (unsigned int)time(NULL) ^ 0x12345678u;
+void* job_shuffle(void* arg) {
+    ShuffleArgs* argShuffle = (ShuffleArgs*)arg;
+    unsigned int seed = (unsigned int)time(NULL);
 
     assert(list->size >= 3);
 
     while (atomic_load(&running)) {
         Node* prev = NULL;
+        pthread_mutex_t* left_mutex = &list->mutex_head;
+
+        pthread_mutex_lock(left_mutex);
+
+        Node* a = list->first;
+        if (a == NULL) {
+            pthread_mutex_unlock(left_mutex);
+            break;
+        }
+        pthread_mutex_lock(&a->mutex);
+
+        Node* b = a->next;
+        if (b == NULL) {
+            pthread_mutex_unlock(&a->mutex);
+            pthread_mutex_unlock(left_mutex);
+            break;
+        }
+        pthread_mutex_lock(&b->mutex);
 
         while (1) {
-            pthread_mutex_t* left_mutex =
-                prev ? &prev->mutex : &list->mutex_head;
-
-            pthread_mutex_lock(left_mutex);
-
-            Node* a = prev ? prev->next : list->first;
-
-            if (a == NULL) {
-                pthread_mutex_unlock(left_mutex);
-                break;
-            }
-
-            pthread_mutex_lock(&a->mutex);
-
-            Node* b = a->next;
-
-            if (b == NULL) {
-                pthread_mutex_unlock(&a->mutex);
-                pthread_mutex_unlock(left_mutex);
-                break;
-            }
-
-            pthread_mutex_lock(&b->mutex);
+            Node* new_prev;
+            Node* new_a;
 
             if (rand_r(&seed) % 2 == 1) {
                 if (prev != NULL) {
@@ -201,189 +149,86 @@ void* job4(void* arg) {
                 } else {
                     list->first = b;
                 }
-
                 a->next = b->next;
                 b->next = a;
 
-                atomic_fetch_add(&thread4_swaps_count, 1);
+                atomic_fetch_add(argShuffle->swaps, 1);
 
-                prev = b;
+                new_prev = b;
+                new_a = a;
             } else {
-                prev = a;
+                new_prev = a;
+                new_a = b;
             }
 
-            pthread_mutex_unlock(&b->mutex);
-            pthread_mutex_unlock(&a->mutex);
+            Node* c = new_a->next;
+
+            if (c == NULL) {
+                pthread_mutex_unlock(&new_a->mutex);
+                pthread_mutex_unlock(&new_prev->mutex);
+                pthread_mutex_unlock(left_mutex);
+                break;
+            }
+
+            pthread_mutex_lock(&c->mutex);
             pthread_mutex_unlock(left_mutex);
+
+            prev = new_prev;
+            left_mutex = &prev->mutex;
+            a = new_a;
+            b = c;
         }
-
-        atomic_fetch_add(&thread4_iterations_count, 1);
+        atomic_fetch_add(argShuffle->iterations, 1);
     }
-
     return NULL;
 }
-
-
-void* job5(void* arg) {
-    (void)arg;
-
-    unsigned int seed = time(NULL);
-
-    assert(list->size >= 3);
-
-    while (atomic_load(&running)) {
-        Node* prev = NULL;
-
-        while (1) {
-            pthread_mutex_t* left_mutex =
-                prev ? &prev->mutex : &list->mutex_head;
-
-            pthread_mutex_lock(left_mutex);
-
-            Node* a = prev ? prev->next : list->first;
-
-            if (a == NULL) {
-                pthread_mutex_unlock(left_mutex);
-                break;
-            }
-
-            pthread_mutex_lock(&a->mutex);
-
-            Node* b = a->next;
-
-            if (b == NULL) {
-                pthread_mutex_unlock(&a->mutex);
-                pthread_mutex_unlock(left_mutex);
-                break;
-            }
-
-            pthread_mutex_lock(&b->mutex);
-
-            if (rand_r(&seed) % 2 == 1) {
-                if (prev != NULL) {
-                    prev->next = b;
-                } else {
-                    list->first = b;
-                }
-
-                a->next = b->next;
-                b->next = a;
-
-                atomic_fetch_add(&thread5_swaps_count, 1);
-
-                prev = b;
-            } else {
-                prev = a;
-            }
-
-            pthread_mutex_unlock(&b->mutex);
-            pthread_mutex_unlock(&a->mutex);
-            pthread_mutex_unlock(left_mutex);
-        }
-
-        atomic_fetch_add(&thread5_iterations_count, 1);
-    }
-
-    return NULL;
-}
-
-
-/* Поток 6: случайная перестановка соседних узлов */
-void* job6(void* arg) {
-    (void)arg;
-
-    unsigned int seed = (unsigned int)time(NULL) ^ 0x3456789Au;
-
-    assert(list->size >= 3);
-
-    while (atomic_load(&running)) {
-        Node* prev = NULL;
-
-        while (1) {
-            pthread_mutex_t* left_mutex =
-                prev ? &prev->mutex : &list->mutex_head;
-
-            pthread_mutex_lock(left_mutex);
-
-            Node* a = prev ? prev->next : list->first;
-
-            if (a == NULL) {
-                pthread_mutex_unlock(left_mutex);
-                break;
-            }
-
-            pthread_mutex_lock(&a->mutex);
-
-            Node* b = a->next;
-
-            if (b == NULL) {
-                pthread_mutex_unlock(&a->mutex);
-                pthread_mutex_unlock(left_mutex);
-                break;
-            }
-
-            pthread_mutex_lock(&b->mutex);
-
-            if (rand_r(&seed) % 2 == 1) {
-                if (prev != NULL) {
-                    prev->next = b;
-                } else {
-                    list->first = b;
-                }
-
-                a->next = b->next;
-                b->next = a;
-
-                atomic_fetch_add(&thread6_swaps_count, 1);
-
-                prev = b;
-            } else {
-                prev = a;
-            }
-
-            pthread_mutex_unlock(&b->mutex);
-            pthread_mutex_unlock(&a->mutex);
-            pthread_mutex_unlock(left_mutex);
-        }
-
-        atomic_fetch_add(&thread6_iterations_count, 1);
-    }
-
-    return NULL;
-}
-
 
 int main(void) {
+
     srand((unsigned int)time(NULL));
 
     list = list_init();
+
     assert(list != NULL);
 
-    fill_list(list, LIST_SIZE);
+    fill_list(list, 10);
 
-    pthread_t t1, t2, t3, t4, t5, t6;
+    pthread_t t1, t2, t3;
+
+    const int shuffle_thread_count = 3;
+
+    pthread_t shufflers[shuffle_thread_count];
+
+    CompareArgs cmp_args[8] = {
+        {COMPARE_ASC, &thread1_iterations_count, &thread1_pairs_count},
+        {COMPARE_DESC, &thread2_iterations_count, &thread2_pairs_count},
+        {COMPARE_EQ, &thread3_iterations_count, &thread3_pairs_count},
+    };
+
+    ShuffleArgs shuf_args[] = {
+        {&thread4_iterations_count, &thread4_swaps_count},
+        {&thread5_iterations_count, &thread5_swaps_count},
+        {&thread6_iterations_count, &thread6_swaps_count},
+    };
 
     int err;
 
-    err = pthread_create(&t1, NULL, job1, NULL);
+    err = pthread_create(&t1, NULL, job_compare, &cmp_args[0]);
     assert(err == 0);
 
-    err = pthread_create(&t2, NULL, job2, NULL);
+    err = pthread_create(&t2, NULL, job_compare, &cmp_args[1]);
     assert(err == 0);
 
-    err = pthread_create(&t3, NULL, job3, NULL);
+    err = pthread_create(&t3, NULL, job_compare, &cmp_args[2]);
     assert(err == 0);
 
-    err = pthread_create(&t4, NULL, job4, NULL);
-    assert(err == 0);
-
-    err = pthread_create(&t5, NULL, job5, NULL);
-    assert(err == 0);
-
-    err = pthread_create(&t6, NULL, job6, NULL);
-    assert(err == 0);
+    for (int i = 0; i < shuffle_thread_count; i++) {
+        err = pthread_create(&shufflers[i], NULL, job_shuffle, &shuf_args[i]);
+        assert(err == 0);
+    }
 
     printf("Размер списка: %d\n", LIST_SIZE);
+
     printf("Время работы: %u секунд\n", RUN_SECONDS);
 
     sleep(RUN_SECONDS);
@@ -399,14 +244,10 @@ int main(void) {
     err = pthread_join(t3, NULL);
     assert(err == 0);
 
-    err = pthread_join(t4, NULL);
-    assert(err == 0);
-
-    err = pthread_join(t5, NULL);
-    assert(err == 0);
-
-    err = pthread_join(t6, NULL);
-    assert(err == 0);
+    for (int i = 0; i < 3; i++) {
+        err = pthread_join(shufflers[i], NULL);
+        assert(err == 0);
+    }
 
     printf("\n--- Анализ списка ---\n");
 
