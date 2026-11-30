@@ -54,6 +54,6 @@ dkms.conf
 # debug information files
 *.dwo
 
-/build
-/build-tsan
-/cmake-build-debug
+build/
+build-tsan/
+cmake-build-debug/

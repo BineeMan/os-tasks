@@ -24,11 +24,11 @@ LogLevel Logger::minLevel() const noexcept {
 
 const char* Logger::levelToString(LogLevel level) noexcept {
     switch (level) {
-        case LogLevel::DEBUG:  return "DEBUG";
-        case LogLevel::LOG:    return "LOG";
+        case LogLevel::DEBUG: return "DEBUG";
+        case LogLevel::LOG: return "LOG";
         case LogLevel::NOTICE: return "NOTICE";
-        case LogLevel::WARN:   return "WARN";
-        case LogLevel::ERROR:  return "ERROR";
+        case LogLevel::WARN: return "WARN";
+        case LogLevel::ERROR: return "ERROR";
     }
     return "UNKNOWN";
 }
@@ -75,4 +75,4 @@ void Logger::log(LogLevel level,
     }
 }
 
-} // namespace proxy::core
+}

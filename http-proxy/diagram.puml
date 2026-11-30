@@ -1,0 +1,644 @@
+@startuml
+
+
+
+
+
+/' Objects '/
+
+namespace proxy {
+	namespace net {
+		class ClientSession {
+			+ClientSession(EventLoop& client_loop, EventLoop& upstream_loop, DnsResolver& resolver, cache::CacheManager& cache_manager, Socket client_sock, std::string client_addr, std::function<void ( )> on_closed, function<void ( const std::shared_ptr<UpstreamSession>& )> on_upstream_created)
+			-function<void()
+			+~ClientSession()
+			-resolver_ : DnsResolver&
+			-loop_ : EventLoop&
+			-upstream_loop_ : EventLoop&
+			-client_sock_ : Socket
+			-state_ : State
+			-cache_eof_reached_ : bool
+			-direct_upstream_finished_ : bool
+			-response_headers_sent_ : bool
+			-cache_manager_ : cache::CacheManager&
+			-on_upstream_created_ : function<void ( const std::shared_ptr<UpstreamSession>& )>
+			-request_parser_ : http::HttpRequestParser
+			-cache_read_offset_ : size_t
+			-front_out_offset_ : size_t
+			-queued_out_bytes_ : size_t
+			-request_body_forwarded_ : size_t
+			+{static} kHighWatermarkBytes : static constexpr size_t
+			+{static} kLowWatermarkBytes : static constexpr size_t
+			-out_queue_ : std::deque<std::vector<uint8_t>>
+			-direct_upstream_ : std::shared_ptr<UpstreamSession>
+			-cache_entry_ : std::shared_ptr<cache::CacheEntry>
+			-client_addr_ : std::string
+			-cache_sub_id_ : uint64_t
+			-closeSession() : void
+			-detachFromCache() : void
+			-enqueueClientOutput(std::vector<uint8_t>&& data) : void
+			+forceClose() : void
+			-handleClientEvent(short revents) : void
+			-handleClientRead() : void
+			-handleClientWrite() : void
+			-onCacheUpdated() : void
+			-sendErrorAndClose(int status_code, const std::string& details) : void
+			+start() : void
+			-startCachedGet() : void
+			-startDirectUpstream() : void
+			-updateClientPollEvents() : void
+		}
+
+		class EventLoop {
+			+EventLoop()
+			+~EventLoop()
+			-has_removed_fds_ : bool
+			-computePollTimeoutMs() : int {query}
+			-wakeup_fd_ : int
+			-task_mutex_ : mutable std::mutex
+			-running_ : std::atomic<bool>
+			-timers_ : std::priority_queue<TimerItem, std::vector<TimerItem>, std::greater<TimerItem>>
+			-handlers_ : std::unordered_map<int, FdHandler>
+			-pending_tasks_ : std::vector<Task>
+			-next_timer_id_ : uint64_t
+			+addFd(int fd, short events, function<void ( short revents )> cb) : void
+			-cleanupRemovedFds() : void
+			-drainTasks() : void
+			-handleWakeup() : void
+			+post(function<void ( )> task) : void
+			-processTimers() : void
+			+removeFd(int fd) : void
+			+run() : void
+			+runAfter(std::chrono::milliseconds delay, function<void ( )> cb) : void
+			+stop() : void
+			+updateFd(int fd, short events) : void
+			+wakeup() : void
+		}
+
+		class ResolvedEndpoint::DnsResolver {
+			+DnsResolver(size_t num_threads)
+			+~DnsResolver()
+			-{static} performGetAddrInfo(const std::string& host, uint16_t port) : DnsResult
+			-stopping_ : bool
+			-cv_ : std::condition_variable
+			-mutex_ : std::mutex
+			-queue_ : std::queue<Job>
+			-workers_ : std::vector<std::thread>
+			+resolve(std::string host, uint16_t port, shared_ptr<std::atomic<bool>> cancel_token, function<void ( DnsResult )> cb) : void
+			+stop() : void
+			-workerLoop() : void
+		}
+
+		class Socket {
+			+Socket()
+			+Socket(int fd)
+			+Socket(Socket&& other)
+			+~Socket()
+			+{static} createNonBlockingTcp(int domain) : Socket
+			+{static} createTcpListener(uint16_t port, int backlog) : Socket
+			+operator=(Socket&& other) : Socket&
+			+valid() : bool {query}
+			+fd() : int {query}
+			-fd_ : int
+			+getPendingError() : int {query}
+			+acceptClient(std::string* client_addr) : std::optional<Socket> {query}
+			+close() : void
+			+setNonBlocking() : void
+		}
+
+		class UpstreamSession {
+			+UpstreamSession(EventLoop& loop, DnsResolver& resolver, http::HttpRequest request, std::string serialized_request_headers, Callbacks callbacks)
+			+~UpstreamSession()
+			-callbacks_ : Callbacks
+			-resolver_ : DnsResolver&
+			-dns_cancel_token_ : DnsResolver::CancelToken
+			-loop_ : EventLoop&
+			-last_activity_ : EventLoop::Clock::time_point
+			-sock_ : Socket
+			-state_ : State
+			-connect_in_progress_ : bool
+			-read_paused_ : bool
+			-watchdog_scheduled_ : bool
+			-chunked_decoder_ : http::ChunkedDecoder
+			-request_ : http::HttpRequest
+			-response_parser_ : http::HttpResponseParser
+			-body_bytes_received_ : size_t
+			-front_write_offset_ : size_t
+			-next_endpoint_idx_ : size_t
+			+{static} kIoTimeout : static constexpr auto
+			-write_queue_ : std::deque<std::vector<uint8_t>>
+			-self_keepalive_ : std::shared_ptr<UpstreamSession>
+			-endpoints_ : std::vector<ResolvedEndpoint>
+			+appendRequestBody(std::vector<uint8_t>&& chunk) : void
+			+cancel() : void
+			-cleanupSocket() : void
+			-fail(int status_code, const std::string& reason) : void
+			-handleConnectCompletion() : void
+			-handleRead() : void
+			-handleSocketEvent(short revents) : void
+			-handleWrite() : void
+			-processIncomingBytes(const uint8_t* data, size_t len) : void
+			-scheduleWatchdog() : void
+			+setReadPaused(bool paused) : void
+			+start() : void
+			-succeed() : void
+			-touchActivity() : void
+			-tryConnectNextEndpoint() : void
+			-updatePollEvents() : void
+		}
+
+		enum ClientSession::State {
+			Closed
+			ForwardingRequestBody
+			ReadingRequestHeaders
+			SendingError
+			StreamingResponse
+		}
+
+		enum UpstreamSession::State {
+			ActiveIo
+			Connecting
+			Finished
+			Init
+			ResolvingDns
+		}
+
+		class EventLoop::FdHandler {
+			+removed : bool
+			+callback : function<void ( short revents )>
+			+events : short
+		}
+
+		class EventLoop::TimerItem {
+			+deadline : Clock::time_point
+			+operator>(TimerItem other) : bool {query}
+			+callback : function<void ( )>
+			+id : uint64_t
+		}
+
+		class ResolvedEndpoint {
+			+family : int
+			+protocol : int
+			+socktype : int
+			+addr : sockaddr_storage
+			+addrlen : socklen_t
+		}
+
+		class ResolvedEndpoint::DnsResolver::Job {
+			+callback : function<void ( DnsResult )>
+			+cancel_token : shared_ptr<std::atomic<bool>>
+			+host : std::string
+			+port : uint16_t
+		}
+
+		class ResolvedEndpoint::DnsResult {
+			+success : bool
+			+error_message : std::string
+			+endpoints : std::vector<ResolvedEndpoint>
+		}
+
+		class UpstreamSession::Callbacks {
+			+function<void(const http::HttpResponseHead &, const std::string& serialized_headers)
+			+function<void(std::vector<uint8_t>&& chunk)
+			+function<void()
+			+function<void(int status_code, const std::string& reason)
+		}
+	}
+
+	namespace http {
+		class ChunkedDecoder {
+			-state_ : State
+			+decode(const uint8_t* data, size_t len, std::vector<uint8_t>& out) : int
+			-current_chunk_remaining_ : size_t
+			-line_buf_ : std::string
+		}
+
+		class HttpBuilder {
+			+{static} badGateway(std::string_view details) : std::string
+			+{static} badRequest(std::string_view details) : std::string
+			+{static} buildErrorResponse(int status_code, std::string_view details) : std::string
+			+{static} gatewayTimeout(std::string_view details) : std::string
+			+{static} internalServerError(std::string_view details) : std::string
+			+{static} serviceUnavailable(std::string_view details) : std::string
+			-{static} statusText(int status_code) : std::string_view
+		}
+
+		class HttpRequestParser {
+			-request_ : HttpRequest
+			+request() : HttpRequest& {query}
+			-complete_ : bool
+			+isComplete() : bool {query}
+			-parseRequestLine(std::string_view line) : bool
+			-parseTargetUrl(std::string_view target) : bool
+			+feed(const uint8_t* data, size_t len) : int
+			-parseHeadersBlock(std::string_view header_block) : int
+			+{static} kMaxHeaderBytes : static constexpr size_t
+			-buffer_ : std::string
+			+serializeForUpstream() : std::string {query}
+			-body_remainder_ : std::vector<uint8_t>
+			+bodyRemainder() : std::vector<uint8_t>& {query}
+			-applyHostHeaderIfNeeded() : void
+			+clearBodyRemainder() : void
+		}
+
+		class HttpResponseParser {
+			-head_ : HttpResponseHead
+			+responseHead() : HttpResponseHead& {query}
+			+headersComplete() : bool {query}
+			-headers_complete_ : bool
+			-parseStatusLine(std::string_view line) : bool
+			+feed(const uint8_t* data, size_t len) : int
+			-parseHeadersBlock(std::string_view header_block) : int
+			+{static} kMaxResponseHeaderBytes : static constexpr size_t
+			-buffer_ : std::string
+			+serializeHeadersForClient(bool is_head_request) : std::string {query}
+			-body_remainder_ : std::vector<uint8_t>
+			+takeBodyRemainder() : std::vector<uint8_t>
+		}
+
+		enum ChunkedDecoder::State {
+			Done
+			ReadChunkCrlf
+			ReadChunkData
+			ReadChunkSize
+			ReadTrailers
+		}
+
+		enum ChunkedDecoder::Status {
+			Complete
+			Error
+			InProgress
+		}
+
+		enum HttpMethod {
+			DELETE_METHOD
+			GET
+			HEAD
+			POST
+			PUT
+			UNKNOWN
+		}
+
+		enum ParseResult {
+			Complete
+			Error400
+			Error502
+			NeedMoreData
+		}
+
+		class HttpHeader {
+			+name : std::string
+			+value : std::string
+		}
+
+		class HttpRequest {
+			+method : HttpMethod
+			+has_chunked_encoding : bool
+			+version_minor : int
+			+content_length : std::optional<size_t>
+			+canonical_url : std::string
+			+host : std::string
+			+host_header : std::string
+			+method_str : std::string
+			+path_and_query : std::string
+			+raw_target : std::string
+			+headers : std::vector<HttpHeader>
+			+port : uint16_t
+		}
+
+		class HttpResponseHead {
+			+is_chunked : bool
+			+status_code : int
+			+version_minor : int
+			+content_length : std::optional<size_t>
+			+content_type : std::string
+			+reason_phrase : std::string
+			+headers : std::vector<HttpHeader>
+		}
+	}
+
+	namespace core {
+		class Logger {
+			-Logger()
+			+{static} instance() : Logger&
+			-{static} levelToString(LogLevel level) : char*
+			+minLevel() : int {query}
+			-mutex_ : mutable std::mutex
+			-min_level_ : std::atomic<LogLevel>
+			+debug(std::string_view msg, int fd, std::string_view url) : void
+			+error(std::string_view msg, int fd, std::string_view url) : void
+			+info(std::string_view msg, int fd, std::string_view url) : void
+			+log(LogLevel level, std::string_view message, int socket_fd, std::string_view url) : void
+			+notice(std::string_view msg, int fd, std::string_view url) : void
+			+setMinLevel(LogLevel level) : void
+			+warn(std::string_view msg, int fd, std::string_view url) : void
+		}
+
+		class ProxyServer {
+			+ProxyServer(const Config& config)
+			+~ProxyServer()
+			-config_ : Config
+			-signal_handler_ : SignalHandler
+			-cache_gc_worker_ : cache::CacheGCWorker
+			-cache_manager_ : cache::CacheManager
+			-dns_resolver_ : net::DnsResolver
+			-acceptor_loop_ : net::EventLoop
+			-upstream_loop_ : net::EventLoop
+			-listener_ : net::Socket
+			-shutting_down_ : std::atomic<bool>
+			-active_sessions_count_ : std::atomic<size_t>
+			-next_worker_ : std::atomic<size_t>
+			-sessions_drained_cv_ : std::condition_variable
+			-sessions_mutex_ : std::mutex
+			-upstream_sessions_mutex_ : std::mutex
+			-upstream_thread_ : std::thread
+			-worker_threads_ : std::vector<std::thread>
+			-worker_loops_ : std::vector<std::unique_ptr<net::EventLoop>>
+			-worker_sessions_ : std::vector<std::unordered_set<std::shared_ptr<net::ClientSession>>>
+			-active_upstreams_ : std::vector<std::weak_ptr<net::UpstreamSession>>
+			-gracefulShutdown() : void
+			-handleAccept() : void
+			-registerSession(size_t worker_idx, const std::shared_ptr<net::ClientSession>& session) : void
+			-registerUpstream(const std::shared_ptr<net::UpstreamSession>& upstream) : void
+			-rejectWith503(net::Socket client_sock, const std::string& client_addr) : void
+			+run() : void
+			-unregisterSession(size_t worker_idx, const std::shared_ptr<net::ClientSession>& session) : void
+		}
+
+		class SignalHandler {
+			+SignalHandler()
+			+~SignalHandler()
+			+fd() : int {query}
+			+readSignal() : int
+			-sfd_ : int
+			+{static} blockTerminationSignals() : void
+		}
+
+		enum LogLevel {
+			DEBUG
+			ERROR
+			LOG
+			NOTICE
+			WARN
+		}
+
+		class Config {
+			+listen_backlog : int
+			+cache_initial_size : size_t
+			+cache_max_size : size_t
+			+max_active_sessions : size_t
+			+max_client_threads : size_t
+			+{static} parseSizeWithSuffix(const std::string& value) : size_t
+			+{static} parseArgs(int argc, char* argv) : std::optional<Config>
+			+port : uint16_t
+			+cache_ttl_seconds : uint32_t
+			+{static} printHelp(const char* program_name) : void
+		}
+	}
+
+	namespace cache {
+		class CacheEntry {
+			+CacheEntry(std::string url, size_t max_cache_size, std::chrono::seconds ttl, function<void ( ssize_t delta )> on_bytes_delta, function<void ( const std::string& url, CacheEntry* self )> on_invalidate)
+			+~CacheEntry()
+			-expires_at_ : Clock::time_point
+			+readFrom(size_t offset, size_t max_bytes) : ReadResult {query}
+			-state_ : State
+			-headers_ready_ : bool
+			+isBypassed() : bool {query}
+			+isExpired(Clock::time_point now) : bool {query}
+			+isReusableForNewReader(Clock::time_point now) : bool {query}
+			-upstream_paused_ : bool
+			-max_cache_size_ : const size_t
+			-ttl_ : const std::chrono::seconds
+			-url_ : const std::string
+			-pause_upstream_cb_ : function<void ( bool paused )>
+			-on_invalidate_ : function<void ( const std::string& url, CacheEntry* self )>
+			-on_bytes_delta_ : function<void ( ssize_t delta )>
+			-error_code_ : int
+			-mutex_ : mutable std::mutex
+			+accountedBytes() : size_t {query}
+			+activeReaders() : size_t {query}
+			-base_offset_ : size_t
+			-accounted_bytes_ : std::atomic<size_t>
+			-active_readers_ : std::atomic<size_t>
+			+getHeadersIfReady() : std::optional<std::string> {query}
+			-content_type_ : std::string
+			-error_reason_ : std::string
+			-serialized_headers_ : std::string
+			+url() : std::string& {query}
+			-subscribers_ : std::vector<Subscriber>
+			-data_ : std::vector<uint8_t>
+			-next_sub_id_ : uint64_t
+			+subscribe(net::EventLoop* loop, std::function<void ( )> on_update) : uint64_t
+			+addReader() : void
+			+appendBodyChunk(std::vector<uint8_t>&& chunk) : void
+			-dispatchNotifications(std::vector<std::pair<net::EventLoop*, std::function<void ( )>>>& targets) : void
+			-evaluateUpstreamBackpressureLocked() : void
+			+markComplete() : void
+			+markError(int status_code, std::string reason) : void
+			-notifySubscribersLocked(std::vector<std::pair<net::EventLoop*, std::function<void ( )>>>& out) : void
+			+onUpstreamHeaders(const http::HttpResponseHead& head, std::string serialized_headers) : void
+			+releaseReader() : void
+			+setUpstreamPauseCallback(function<void ( bool paused )> cb) : void
+			-switchToBypassedLocked() : void
+			-trimBypassedBufferLocked() : void
+			+unsubscribe(uint64_t sub_id) : void
+			-updateAccountedBytesLocked(size_t new_accounted) : void
+			+updateSubscriberOffset(uint64_t sub_id, size_t offset, bool backpressure_paused) : void
+		}
+
+		class CacheGCWorker {
+			+CacheGCWorker(CacheManager& manager)
+			+~CacheGCWorker()
+			-manager_ : CacheManager&
+			-running_ : std::atomic<bool>
+			-thread_ : std::thread
+			+start() : void
+			+stop() : void
+			-threadLoop() : void
+		}
+
+		class CacheManager {
+			+CacheManager(size_t initial_size, size_t max_size, std::chrono::seconds ttl)
+			+~CacheManager()
+			+acquireOrCreate(const std::string& url) : LookupResult
+			-gc_wakeup_flag_ : bool
+			-initial_size_ : const size_t
+			-max_size_ : const size_t
+			-ttl_ : const std::chrono::seconds
+			-gc_mutex_ : mutable std::mutex
+			-mutex_ : mutable std::mutex
+			+allocatedCapacity() : size_t {query}
+			+maxSize() : size_t {query}
+			+usedBytes() : size_t {query}
+			-allocated_capacity_ : std::atomic<size_t>
+			-used_bytes_ : std::atomic<size_t>
+			+timeUntilNextMaintenance() : std::chrono::milliseconds {query}
+			-gc_cv_ : std::condition_variable
+			-lru_list_ : std::list<std::string>
+			+gcMutex() : std::mutex&
+			-entries_ : std::unordered_map<std::string, MapNode>
+			+invalidateEntry(const std::string& url, CacheEntry* target) : void
+			+notifyGcWorker() : void
+			-onEntryBytesDelta(ssize_t delta) : void
+			+runMaintenanceCycle() : void
+			+waitForGcTrigger(std::unique_lock<std::mutex>& lock, std::chrono::milliseconds timeout) : void
+		}
+
+		enum CacheEntry::State {
+			Bypassed
+			Complete
+			Failed
+			Loading
+		}
+
+		class CacheEntry::ReadResult {
+			+eof : bool
+			+has_error : bool
+			+error_code : int
+			+error_reason : std::string
+			+bytes : std::vector<uint8_t>
+		}
+
+		class CacheEntry::Subscriber {
+			+function<void()
+			+paused : bool
+			+loop : net::EventLoop*
+			+read_offset : size_t
+			+id : uint64_t
+		}
+
+		class CacheManager::LookupResult {
+			+is_leader : bool
+			+entry : std::shared_ptr<CacheEntry>
+		}
+
+		class CacheManager::MapNode {
+			+lru_it : std::list<std::string>::iterator
+			+entry : std::shared_ptr<CacheEntry>
+		}
+	}
+}
+
+
+
+
+
+/' Inheritance relationships '/
+
+
+
+
+/' Aggregation relationships '/
+
+proxy.cache.CacheEntry o-- proxy.cache.CacheEntry
+
+
+proxy.cache.CacheGCWorker *-- proxy.cache.CacheManager
+
+
+proxy.cache.CacheManager::LookupResult o-- proxy.cache.CacheEntry
+
+
+proxy.cache.CacheManager::MapNode o-- proxy.cache.CacheEntry
+
+
+proxy.net.ClientSession "2" *-- proxy.net.EventLoop
+
+
+proxy.net.ClientSession *-- proxy.net.Socket
+
+
+proxy.net.ClientSession "2" o-- proxy.net.UpstreamSession
+
+
+proxy.http.HttpRequest *-- proxy.http.HttpHeader
+
+
+proxy.http.HttpRequest *-- proxy.http.HttpMethod
+
+
+proxy.http.HttpRequestParser *-- proxy.http.HttpRequest
+
+
+proxy.http.HttpResponseHead *-- proxy.http.HttpHeader
+
+
+proxy.http.HttpResponseParser *-- proxy.http.HttpResponseHead
+
+
+proxy.core.Logger *-- proxy.core.LogLevel
+
+
+proxy.core.ProxyServer *-- proxy.core.Config
+
+
+proxy.core.ProxyServer *-- proxy.core.SignalHandler
+
+
+proxy.net.ResolvedEndpoint::DnsResult *-- proxy.net.ResolvedEndpoint
+
+
+proxy.net.UpstreamSession *-- proxy.net.EventLoop
+
+
+proxy.net.UpstreamSession *-- proxy.net.ResolvedEndpoint
+
+
+proxy.net.UpstreamSession *-- proxy.net.Socket
+
+
+proxy.net.UpstreamSession o-- proxy.net.UpstreamSession
+
+
+
+
+
+
+/' Nested objects '/
+
+proxy.cache.CacheEntry +-- proxy.cache.CacheEntry.ReadResult
+
+
+proxy.cache.CacheEntry +-- proxy.cache.CacheEntry.State
+
+
+proxy.cache.CacheEntry +-- proxy.cache.CacheEntry.Subscriber
+
+
+proxy.cache.CacheManager +-- proxy.cache.CacheManager.LookupResult
+
+
+proxy.cache.CacheManager +-- proxy.cache.CacheManager.MapNode
+
+
+proxy.http.ChunkedDecoder +-- proxy.http.ChunkedDecoder.State
+
+
+proxy.http.ChunkedDecoder +-- proxy.http.ChunkedDecoder.Status
+
+
+proxy.net.ClientSession +-- proxy.net.ClientSession.State
+
+
+proxy.net.EventLoop +-- proxy.net.EventLoop.FdHandler
+
+
+proxy.net.EventLoop +-- proxy.net.EventLoop.TimerItem
+
+
+proxy.net.ResolvedEndpoint +-- proxy.net.ResolvedEndpoint.DnsResolver
+
+
+proxy.net.ResolvedEndpoint +-- proxy.net.ResolvedEndpoint.DnsResult
+
+
+proxy.net.UpstreamSession +-- proxy.net.UpstreamSession.Callbacks
+
+
+proxy.net.UpstreamSession +-- proxy.net.UpstreamSession.State
+
+
+
+
+@enduml
