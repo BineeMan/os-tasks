@@ -3,7 +3,6 @@
 #include "cache/CacheEntry.hpp"
 #include "cache/CacheManager.hpp"
 #include "http/HttpParser.hpp"
-#include "net/DnsResolver.hpp"
 #include "net/EventLoop.hpp"
 #include "net/Socket.hpp"
 #include "net/UpstreamSession.hpp"
@@ -27,7 +26,6 @@ public:
 
     ClientSession(EventLoop& client_loop,
                   EventLoop& upstream_loop,
-                  DnsResolver& resolver,
                   cache::CacheManager& cache_manager,
                   Socket client_sock,
                   std::string client_addr,
@@ -67,7 +65,6 @@ private:
 
     EventLoop& loop_;
     EventLoop& upstream_loop_;
-    DnsResolver& resolver_;
     cache::CacheManager& cache_manager_;
 
     Socket client_sock_;

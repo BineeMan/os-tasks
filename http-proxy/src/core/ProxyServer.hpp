@@ -5,7 +5,6 @@
 #include "core/Config.hpp"
 #include "core/SignalHandler.hpp"
 #include "net/ClientSession.hpp"
-#include "net/DnsResolver.hpp"
 #include "net/EventLoop.hpp"
 #include "net/Socket.hpp"
 #include "net/UpstreamSession.hpp"
@@ -44,7 +43,6 @@ private:
     net::EventLoop acceptor_loop_;
     net::Socket listener_;
 
-    net::DnsResolver dns_resolver_;
     cache::CacheManager cache_manager_;
     cache::CacheGCWorker cache_gc_worker_;
 

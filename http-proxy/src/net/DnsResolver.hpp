@@ -1,15 +1,8 @@
 #pragma once
 
-#include <atomic>
-#include <condition_variable>
 #include <cstdint>
-#include <functional>
-#include <memory>
-#include <mutex>
-#include <queue>
 #include <string>
 #include <sys/socket.h>
-#include <thread>
 #include <vector>
 
 namespace proxy::net {
@@ -30,40 +23,12 @@ namespace proxy::net {
 
     class DnsResolver {
     public:
-        using CancelToken = std::shared_ptr<std::atomic<bool>>;
-        using Callback = std::function<void(DnsResult)>;
+        DnsResolver() = delete;
 
-        explicit DnsResolver(size_t num_threads = 2);
-        ~DnsResolver();
-
-        DnsResolver(const DnsResolver&) = delete;
-        DnsResolver& operator=(const DnsResolver&) = delete;
-
-        // Enqueues asynchronous DNS resolution. Callback is invoked on a DNS worker thread
-        // (caller should marshal back to its EventLoop via EventLoop::post).
-        void resolve(std::string host,
-                     uint16_t port,
-                     CancelToken cancel_token,
-                     Callback cb);
-
-        void stop();
+        static DnsResult resolve(const std::string& host, uint16_t port);
 
     private:
-        struct Job {
-            std::string host;
-            uint16_t port;
-            CancelToken cancel_token;
-            Callback callback;
-        };
-
-        void workerLoop();
-        static DnsResult performGetAddrInfo(const std::string& host, uint16_t port);
-
-        std::vector<std::thread> workers_;
-        std::mutex mutex_;
-        std::condition_variable cv_;
-        std::queue<Job> queue_;
-        bool stopping_ = false;
+        static void sortIpv4First(std::vector<ResolvedEndpoint>& endpoints);
     };
 
 }

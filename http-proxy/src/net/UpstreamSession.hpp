@@ -29,7 +29,6 @@ public:
     };
 
     UpstreamSession(EventLoop& loop,
-                    DnsResolver& resolver,
                     http::HttpRequest request,
                     std::string serialized_request_headers,
                     Callbacks callbacks);
@@ -47,7 +46,6 @@ public:
 private:
     enum class State {
         Init,
-        ResolvingDns,
         Connecting,
         ActiveIo,
         Finished
@@ -67,12 +65,10 @@ private:
     void cleanupSocket();
 
     EventLoop& loop_;
-    DnsResolver& resolver_;
     http::HttpRequest request_;
     Callbacks callbacks_;
 
     State state_ = State::Init;
-    DnsResolver::CancelToken dns_cancel_token_;
     std::vector<ResolvedEndpoint> endpoints_;
     size_t next_endpoint_idx_ = 0;
 

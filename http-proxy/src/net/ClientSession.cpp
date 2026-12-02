@@ -12,7 +12,6 @@ namespace proxy::net {
 
 ClientSession::ClientSession(EventLoop& client_loop,
                              EventLoop& upstream_loop,
-                             DnsResolver& resolver,
                              cache::CacheManager& cache_manager,
                              Socket client_sock,
                              std::string client_addr,
@@ -20,7 +19,6 @@ ClientSession::ClientSession(EventLoop& client_loop,
                              UpstreamCreatedCallback on_upstream_created)
     : loop_(client_loop),
       upstream_loop_(upstream_loop),
-      resolver_(resolver),
       cache_manager_(cache_manager),
       client_sock_(std::move(client_sock)),
       client_addr_(std::move(client_addr)),
@@ -307,7 +305,6 @@ void ClientSession::startCachedGet() {
 
             auto upstream = std::make_shared<UpstreamSession>(
                 upstream_loop_,
-                resolver_,
                 std::move(req_copy),
                 std::move(serialized_req),
                 std::move(cbs));
@@ -445,7 +442,6 @@ void ClientSession::startDirectUpstream() {
 
     direct_upstream_ = std::make_shared<UpstreamSession>(
         loop_,
-        resolver_,
         request_parser_.request(),
         std::move(serialized_req),
         std::move(cbs));

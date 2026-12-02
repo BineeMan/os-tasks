@@ -9,12 +9,10 @@
 
 namespace proxy::net {
     UpstreamSession::UpstreamSession(EventLoop &loop,
-                                     DnsResolver &resolver,
                                      http::HttpRequest request,
                                      std::string serialized_request_headers,
                                      Callbacks callbacks)
         : loop_(loop),
-          resolver_(resolver),
           request_(std::move(request)),
           callbacks_(std::move(callbacks)),
           last_activity_(EventLoop::Clock::now()) {
@@ -66,32 +64,20 @@ namespace proxy::net {
             return;
         }
         self_keepalive_ = shared_from_this();
-        state_ = State::ResolvingDns;
         touchActivity();
         scheduleWatchdog();
 
-        dns_cancel_token_ = std::make_shared<std::atomic<bool> >(false);
-        std::weak_ptr<UpstreamSession> weak_self = shared_from_this();
-        EventLoop *loop_ptr = &loop_;
+        DnsResult res = DnsResolver::resolve(request_.host, request_.port);
+        if (!res.success) {
+            fail(502, res.error_message);
+            return;
+        }
 
-        resolver_.resolve(request_.host, request_.port, dns_cancel_token_,
-                          [weak_self, loop_ptr](DnsResult result) {
-                              loop_ptr->post([weak_self, res = std::move(result)]() mutable {
-                                  auto self = weak_self.lock();
-                                  if (!self || self->state_ != State::ResolvingDns) {
-                                      return;
-                                  }
-                                  if (!res.success) {
-                                      self->fail(502, res.error_message);
-                                      return;
-                                  }
-                                  self->endpoints_ = std::move(res.endpoints);
-                                  self->next_endpoint_idx_ = 0;
-                                  self->state_ = State::Connecting;
-                                  self->touchActivity();
-                                  self->tryConnectNextEndpoint();
-                              });
-                          });
+        endpoints_ = std::move(res.endpoints);
+        next_endpoint_idx_ = 0;
+        state_ = State::Connecting;
+        touchActivity();
+        tryConnectNextEndpoint();
     }
 
     void UpstreamSession::appendRequestBody(std::vector<uint8_t> &&chunk) {
@@ -122,9 +108,7 @@ namespace proxy::net {
             return;
         }
         state_ = State::Finished;
-        if (dns_cancel_token_) {
-            dns_cancel_token_->store(true, std::memory_order_release);
-        }
+
         cleanupSocket();
         callbacks_ = Callbacks{};
         self_keepalive_.reset();
@@ -145,9 +129,7 @@ namespace proxy::net {
         core::Logger::instance().error(reason, fd, request_.canonical_url);
 
         state_ = State::Finished;
-        if (dns_cancel_token_) {
-            dns_cancel_token_->store(true, std::memory_order_release);
-        }
+
         cleanupSocket();
 
         auto cb = std::move(callbacks_.on_error);
