@@ -9,7 +9,7 @@
 namespace proxy::net {
 
 EventLoop::EventLoop() {
-    wakeup_fd_ = ::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    wakeup_fd_ = ::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC); // EFD_NONBLOCK - неблокирующий, EFD_CLOEXEC = close-on-exec
     if (wakeup_fd_ < 0) {
         throw std::system_error(errno, std::generic_category(), "eventfd");
     }
@@ -29,11 +29,11 @@ EventLoop::~EventLoop() {
 }
 
 void EventLoop::addFd(int fd, short events, EventCallback cb) {
-    auto it = handlers_.find(fd);
-    if (it != handlers_.end()) {
-        it->second.events = events;
-        it->second.callback = std::move(cb);
-        it->second.removed = false;
+    auto fd_handler = handlers_.find(fd);
+    if (fd_handler != handlers_.end()) {
+        fd_handler->second.events = events;
+        fd_handler->second.callback = std::move(cb);
+        fd_handler->second.removed = false;
         return;
     }
     handlers_.emplace(fd, FdHandler{events, std::move(cb), false});
@@ -66,7 +66,7 @@ void EventLoop::post(Task task) {
 void EventLoop::wakeup() {
     uint64_t one = 1;
     ssize_t n = ::write(wakeup_fd_, &one, sizeof(one));
-    if (n < 0 && errno != EAGAIN && errno != EINTR) {
+    if (n < 0 && errno != EAGAIN && errno != EINTR) { //EAGAIN - близок к UINT64_MAX, EINTR- вызов прерван сигналом
         // Ignore only if wakeup_fd is already saturated; otherwise report error.
         throw std::system_error(errno, std::generic_category(), "write(eventfd)");
     }
@@ -78,10 +78,10 @@ void EventLoop::handleWakeup() {
         ssize_t n = ::read(wakeup_fd_, &val, sizeof(val));
         if (n < 0) {
             if (errno == EAGAIN || errno == EWOULDBLOCK) {
-                break;
+                break; // счётчик пуст - все прочитали
             }
             if (errno == EINTR) {
-                continue;
+                continue; // прервано сигналом - повторяем
             }
             throw std::system_error(errno, std::generic_category(), "read(eventfd)");
         }
@@ -110,7 +110,7 @@ int EventLoop::computePollTimeoutMs() const {
         }
     }
     if (timers_.empty()) {
-        return -1; // Sleep indefinitely until an event or wakeup arrives
+        return -1; // -1 - спать неопределенное время
     }
 
     const auto now = Clock::now();
@@ -213,4 +213,4 @@ void EventLoop::stop() {
     }
 }
 
-} // namespace proxy::net
+}

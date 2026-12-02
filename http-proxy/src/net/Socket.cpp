@@ -36,7 +36,7 @@ void Socket::close() noexcept {
 }
 
 void Socket::setNonBlocking() {
-    int flags = ::fcntl(fd_, F_GETFL, 0);
+    int flags = ::fcntl(fd_, F_GETFL, 0); //file control. Изменить свойства файла
     if (flags < 0) {
         throw std::system_error(errno, std::generic_category(), "fcntl(F_GETFL)");
     }
@@ -116,4 +116,4 @@ int Socket::getPendingError() const {
     return err;
 }
 
-} // namespace proxy::net
+}

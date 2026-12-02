@@ -14,7 +14,7 @@ namespace proxy::net {
 
     class EventLoop {
     public:
-        using EventCallback = std::function<void(short revents)>;
+        using EventCallback = std::function<void(short revents)>; // returned events
         using Task = std::function<void()>;
         using Clock = std::chrono::steady_clock;
 
@@ -75,4 +75,4 @@ namespace proxy::net {
         std::priority_queue<TimerItem, std::vector<TimerItem>, std::greater<TimerItem>> timers_;
     };
 
-} // namespace proxy::net
+}
