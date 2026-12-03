@@ -16,15 +16,15 @@ namespace proxy::net {
     DnsResult DnsResolver::resolve(const std::string& host, uint16_t port) {
         DnsResult result;
 
-        addrinfo hints{};
-        hints.ai_family = AF_UNSPEC;
-        hints.ai_socktype = SOCK_STREAM;
-        hints.ai_protocol = IPPROTO_TCP;
+        addrinfo addr_info{};
+        addr_info.ai_family = AF_UNSPEC;
+        addr_info.ai_socktype = SOCK_STREAM;
+        addr_info.ai_protocol = IPPROTO_TCP;
 
         const std::string port_str = std::to_string(port);
         addrinfo* raw_list = nullptr;
 
-        int rc = ::getaddrinfo(host.c_str(), port_str.c_str(), &hints, &raw_list);
+        int rc = ::getaddrinfo(host.c_str(), port_str.c_str(), &addr_info, &raw_list);
         if (rc != 0) {
             result.success = false;
             result.error_message = "DNS resolution failed for '" + host + "': " + ::gai_strerror(rc);

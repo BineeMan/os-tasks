@@ -6,10 +6,9 @@
 #include <vector>
 
 namespace proxy::net {
-
     struct ResolvedEndpoint {
         int family = AF_UNSPEC;
-        int socktype = SOCK_STREAM;
+        int socktype = SOCK_STREAM; // потоковая передача данных
         int protocol = 0;
         sockaddr_storage addr{};
         socklen_t addrlen = 0;
@@ -25,10 +24,9 @@ namespace proxy::net {
     public:
         DnsResolver() = delete;
 
-        static DnsResult resolve(const std::string& host, uint16_t port);
+        static DnsResult resolve(const std::string &host, uint16_t port);
 
     private:
-        static void sortIpv4First(std::vector<ResolvedEndpoint>& endpoints);
+        static void sortIpv4First(std::vector<ResolvedEndpoint> &endpoints);
     };
-
 }
