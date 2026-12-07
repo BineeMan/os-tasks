@@ -1,0 +1,3884 @@
+
+// ==================== ./cache/CacheEntry.cpp ====================
+
+#include "cache/CacheEntry.hpp"
+
+#include "core/Logger.hpp"
+
+#include <algorithm>
+
+namespace proxy::cache {
+    CacheEntry::CacheEntry(std::string url,
+                           size_t max_cache_size,
+                           std::chrono::seconds ttl,
+                           BytesDeltaCallback on_bytes_delta,
+                           InvalidateCallback on_invalidate)
+        : url_(std::move(url)),
+          max_cache_size_(max_cache_size),
+          ttl_(ttl),
+          on_bytes_delta_(std::move(on_bytes_delta)),
+          on_invalidate_(std::move(on_invalidate)) {
+    }
+
+    CacheEntry::~CacheEntry() {
+        const size_t prev = accounted_bytes_.exchange(0, std::memory_order_acq_rel);
+        if (prev > 0 && on_bytes_delta_) {
+            on_bytes_delta_(-static_cast<ssize_t>(prev));
+        }
+    }
+
+    void CacheEntry::addReader() noexcept {
+        active_readers_.fetch_add(1, std::memory_order_acq_rel);
+    }
+
+    void CacheEntry::releaseReader() noexcept {
+        const size_t prev = active_readers_.fetch_sub(1, std::memory_order_acq_rel);
+        if (prev == 1) {
+            CancelUpstreamCallback cancel_cb;
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                if (state_ == State::Bypassed) {
+                    data_.clear();
+                    data_.shrink_to_fit();
+                    base_offset_ = 0;
+                    updateAccountedBytesLocked(0);
+                    cancel_cb = std::move(cancel_upstream_cb_);
+                }
+            }
+            if (cancel_cb) {
+                cancel_cb();
+            }
+        }
+    }
+
+    void CacheEntry::updateAccountedBytesLocked(size_t new_accounted) {
+        const size_t old = accounted_bytes_.exchange(new_accounted, std::memory_order_acq_rel);
+        if (old != new_accounted && on_bytes_delta_) {
+            on_bytes_delta_(static_cast<ssize_t>(new_accounted) - static_cast<ssize_t>(old));
+        }
+    }
+
+    void CacheEntry::notifySubscribersLocked(
+        std::vector<std::pair<net::EventLoop *, std::function<void()> > > &out) {
+        out.reserve(subscribers_.size());
+        for (const auto &sub: subscribers_) {
+            if (sub.loop && sub.on_update) {
+                out.emplace_back(sub.loop, sub.on_update);
+            }
+        }
+    }
+
+    void CacheEntry::dispatchNotifications(
+        std::vector<std::pair<net::EventLoop *, std::function<void()> > > &targets) {
+        for (auto &[loop, cb]: targets) {
+            if (loop && cb) {
+                loop->post(std::move(cb));
+            }
+        }
+    }
+
+    uint64_t CacheEntry::subscribe(net::EventLoop *loop, std::function<void()> on_update) {
+        uint64_t id = 0;
+        bool notify_immediately = false;
+        std::function<void()> immediate_cb;
+
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            id = next_sub_id_++;
+            subscribers_.push_back(Subscriber{id, loop, on_update, 0, false});
+
+            if (headers_ready_ || state_ == State::Complete || state_ == State::Failed) {
+                notify_immediately = true;
+                immediate_cb = std::move(on_update);
+            }
+        }
+
+        if (notify_immediately && loop && immediate_cb) {
+            loop->post(std::move(immediate_cb));
+        }
+        return id;
+    }
+
+    void CacheEntry::unsubscribe(uint64_t sub_id) {
+        PauseUpstreamCallback pause_cb;
+        bool new_paused_state = false;
+        bool pause_changed = false;
+
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            subscribers_.erase(
+                std::remove_if(subscribers_.begin(), subscribers_.end(),
+                               [sub_id](const Subscriber &s) { return s.id == sub_id; }),
+                subscribers_.end());
+
+            if (state_ == State::Bypassed) {
+                trimBypassedBufferLocked();
+                bool prev_paused = upstream_paused_;
+                evaluateUpstreamBackpressureLocked();
+                if (prev_paused != upstream_paused_ && pause_upstream_cb_) {
+                    pause_changed = true;
+                    new_paused_state = upstream_paused_;
+                    pause_cb = pause_upstream_cb_;
+                }
+            }
+        }
+
+        if (pause_changed && pause_cb) {
+            pause_cb(new_paused_state);
+        }
+    }
+
+    void CacheEntry::updateSubscriberOffset(uint64_t sub_id, size_t offset, bool backpressure_paused) {
+        PauseUpstreamCallback pause_cb;
+        bool new_paused_state = false;
+        bool pause_changed = false;
+
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            for (auto &sub: subscribers_) {
+                if (sub.id == sub_id) {
+                    sub.read_offset = offset;
+                    sub.paused = backpressure_paused;
+                    break;
+                }
+            }
+
+            if (state_ == State::Bypassed) {
+                trimBypassedBufferLocked();
+                bool prev_paused = upstream_paused_;
+                evaluateUpstreamBackpressureLocked();
+                if (prev_paused != upstream_paused_ && pause_upstream_cb_) {
+                    pause_changed = true;
+                    new_paused_state = upstream_paused_;
+                    pause_cb = pause_upstream_cb_;
+                }
+            }
+        }
+
+        if (pause_changed && pause_cb) {
+            pause_cb(new_paused_state);
+        }
+    }
+
+    void CacheEntry::setUpstreamPauseCallback(PauseUpstreamCallback cb) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        pause_upstream_cb_ = std::move(cb);
+    }
+
+    void CacheEntry::setUpstreamCancelCallback(CancelUpstreamCallback cb) {
+        bool cancel_immediately = false;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (state_ == State::Bypassed && active_readers_.load(std::memory_order_acquire) == 0) {
+                cancel_immediately = true;
+            } else {
+                cancel_upstream_cb_ = std::move(cb);
+            }
+        }
+        if (cancel_immediately && cb) {
+            cb();
+        }
+    }
+
+    void CacheEntry::switchToBypassedLocked(CancelUpstreamCallback &cancel_out) {
+        if (state_ == State::Bypassed) {
+            return;
+        }
+        state_ = State::Bypassed;
+        updateAccountedBytesLocked(0);
+        trimBypassedBufferLocked();
+        if (active_readers_.load(std::memory_order_acquire) == 0) {
+            data_.clear();
+            data_.shrink_to_fit();
+            base_offset_ = 0;
+            cancel_out = std::move(cancel_upstream_cb_);
+        }
+    }
+
+    void CacheEntry::trimBypassedBufferLocked() {
+        if (subscribers_.empty()) {
+            base_offset_ += data_.size();
+            data_.clear();
+            return;
+        }
+        size_t min_offset = subscribers_.front().read_offset;
+        for (const auto &sub: subscribers_) {
+            min_offset = std::min(min_offset, sub.read_offset);
+        }
+        if (min_offset > base_offset_) {
+            size_t trim = std::min(min_offset - base_offset_, data_.size());
+            data_.erase(data_.begin(), data_.begin() + static_cast<std::ptrdiff_t>(trim));
+            base_offset_ += trim;
+        }
+    }
+
+    void CacheEntry::evaluateUpstreamBackpressureLocked() {
+        if (state_ != State::Bypassed) {
+            upstream_paused_ = false;
+            return;
+        }
+        bool any_paused = false;
+        for (const auto &sub: subscribers_) {
+            if (sub.paused) {
+                any_paused = true;
+                break;
+            }
+        }
+        upstream_paused_ = any_paused || (data_.size() > 512 * 1024);
+    }
+
+    void CacheEntry::onUpstreamHeaders(const http::HttpResponseHead &head, std::string serialized_headers) {
+        std::vector<std::pair<net::EventLoop *, std::function<void()> > > targets;
+        bool should_invalidate = false;
+        CancelUpstreamCallback cancel_cb;
+
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (state_ == State::Failed) {
+                return;
+            }
+
+            serialized_headers_ = std::move(serialized_headers);
+            content_type_ = head.content_type;
+            headers_ready_ = true;
+
+            // Only HTTP 200 responses within max_cache_size are cached.
+            const bool non_cacheable_status = (head.status_code != 200);
+            const bool exceeds_max_size =
+                    head.content_length.has_value() && (*head.content_length > max_cache_size_);
+
+            if (non_cacheable_status || exceeds_max_size) {
+                if (exceeds_max_size) {
+                    core::Logger::instance().info(
+                        "Resource exceeds --cache-max-size (" + std::to_string(*head.content_length) +
+                        " > " + std::to_string(max_cache_size_) + "), streaming without caching",
+                        -1, url_);
+                }
+                switchToBypassedLocked(cancel_cb);
+                should_invalidate = true;
+            } else {
+                if (head.content_length.has_value() && *head.content_length > 0) {
+                    data_.reserve(*head.content_length);
+                }
+                updateAccountedBytesLocked(serialized_headers_.size());
+            }
+
+            notifySubscribersLocked(targets);
+        }
+
+        if (should_invalidate && on_invalidate_) {
+            on_invalidate_(url_, this);
+        }
+        if (cancel_cb) {
+            cancel_cb();
+        }
+        dispatchNotifications(targets);
+    }
+
+    void CacheEntry::appendBodyChunk(std::vector<uint8_t> &&chunk) {
+        if (chunk.empty()) {
+            return;
+        }
+
+        std::vector<std::pair<net::EventLoop *, std::function<void()> > > targets;
+        bool should_invalidate = false;
+        PauseUpstreamCallback pause_cb;
+        CancelUpstreamCallback cancel_cb;
+        bool new_paused_state = false;
+        bool pause_changed = false;
+
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (state_ == State::Failed) {
+                return;
+            }
+
+            data_.insert(data_.end(), chunk.begin(), chunk.end());
+
+            if (state_ == State::Loading) {
+                const size_t total_entry_bytes = serialized_headers_.size() + data_.size();
+                if (total_entry_bytes > max_cache_size_) {
+                    core::Logger::instance().info(
+                        "Streamed resource exceeded --cache-max-size (" +
+                        std::to_string(total_entry_bytes) + " > " + std::to_string(max_cache_size_) +
+                        "), switching to pass-through",
+                        -1, url_);
+                    switchToBypassedLocked(cancel_cb);
+                    should_invalidate = true;
+                } else {
+                    updateAccountedBytesLocked(total_entry_bytes);
+                }
+            }
+
+            if (state_ == State::Bypassed) {
+                bool prev_paused = upstream_paused_;
+                evaluateUpstreamBackpressureLocked();
+                if (prev_paused != upstream_paused_ && pause_upstream_cb_) {
+                    pause_changed = true;
+                    new_paused_state = upstream_paused_;
+                    pause_cb = pause_upstream_cb_;
+                }
+            }
+
+            notifySubscribersLocked(targets);
+        }
+
+        if (should_invalidate && on_invalidate_) {
+            on_invalidate_(url_, this);
+        }
+        if (cancel_cb) {
+            cancel_cb();
+        }
+        if (pause_changed && pause_cb) {
+            pause_cb(new_paused_state);
+        }
+        dispatchNotifications(targets);
+    }
+
+    void CacheEntry::markComplete() {
+        std::vector<std::pair<net::EventLoop *, std::function<void()> > > targets;
+
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (state_ == State::Failed) {
+                return;
+            }
+
+            if (state_ == State::Loading) {
+                state_ = State::Complete;
+                expires_at_ = Clock::now() + ttl_;
+                core::Logger::instance().debug(
+                    "Cached entry complete (" + std::to_string(data_.size()) + " bytes, MIME='" +
+                    content_type_ + "', TTL=" + std::to_string(ttl_.count()) + "s)",
+                    -1, url_);
+            } else if (state_ == State::Bypassed) {
+                // Keep Bypassed state; once readers finish, data_ is cleared
+                expires_at_ = Clock::now();
+            }
+
+            pause_upstream_cb_ = nullptr;
+            cancel_upstream_cb_ = nullptr;
+            notifySubscribersLocked(targets);
+        }
+
+        dispatchNotifications(targets);
+    }
+
+    void CacheEntry::markError(int status_code, std::string reason) {
+        std::vector<std::pair<net::EventLoop *, std::function<void()> > > targets;
+
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (state_ == State::Failed || state_ == State::Complete) {
+                return;
+            }
+            state_ = State::Failed;
+            error_code_ = status_code;
+            error_reason_ = std::move(reason);
+            pause_upstream_cb_ = nullptr;
+            cancel_upstream_cb_ = nullptr;
+            updateAccountedBytesLocked(0);
+
+            notifySubscribersLocked(targets);
+        }
+
+        if (on_invalidate_) {
+            on_invalidate_(url_, this);
+        }
+        dispatchNotifications(targets);
+    }
+
+    std::optional<std::string> CacheEntry::getHeadersIfReady() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (!headers_ready_) {
+            return std::nullopt;
+        }
+        return serialized_headers_;
+    }
+
+    CacheEntry::ReadResult CacheEntry::readFrom(size_t offset, size_t max_bytes) const {
+        ReadResult res;
+        std::lock_guard<std::mutex> lock(mutex_);
+
+        if (state_ == State::Failed) {
+            res.has_error = true;
+            res.error_code = error_code_;
+            res.error_reason = error_reason_;
+            return res;
+        }
+
+        const size_t total_available_offset = base_offset_ + data_.size();
+        if (offset < total_available_offset) {
+            const size_t rel_start = (offset >= base_offset_) ? (offset - base_offset_) : 0;
+            const size_t avail = data_.size() - rel_start;
+            const size_t to_copy = std::min(avail, max_bytes);
+            res.bytes.assign(
+                data_.begin() + static_cast<std::ptrdiff_t>(rel_start),
+                data_.begin() + static_cast<std::ptrdiff_t>(rel_start + to_copy));
+        }
+
+        const size_t next_offset = offset + res.bytes.size();
+        const bool producer_done =
+                (state_ == State::Complete) || (state_ == State::Bypassed && expires_at_ != Clock::time_point{});
+        if (producer_done && next_offset >= total_available_offset) {
+            res.eof = true;
+        }
+
+        return res;
+    }
+
+    bool CacheEntry::isExpired(Clock::time_point now) const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (state_ == State::Failed || state_ == State::Bypassed) {
+            return true;
+        }
+        if (state_ == State::Complete && now >= expires_at_) {
+            return true;
+        }
+        return false;
+    }
+
+    bool CacheEntry::isReusableForNewReader(Clock::time_point now) const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (state_ == State::Loading) {
+            return true;
+        }
+        if (state_ == State::Complete && now < expires_at_) {
+            return true;
+        }
+        return false;
+    }
+
+    bool CacheEntry::isBypassed() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return state_ == State::Bypassed;
+    }
+}
+
+// ==================== ./cache/CacheEntry.hpp ====================
+
+#pragma once
+
+#include "http/HttpTypes.hpp"
+#include "net/EventLoop.hpp"
+
+#include <atomic>
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <vector>
+
+namespace proxy::cache {
+
+class CacheEntry {
+public:
+    using Clock = std::chrono::steady_clock;
+    using BytesDeltaCallback = std::function<void(ssize_t delta)>;
+    using InvalidateCallback = std::function<void(const std::string& url, CacheEntry* self)>;
+    using PauseUpstreamCallback = std::function<void(bool paused)>;
+    using CancelUpstreamCallback = std::function<void()>;
+
+    enum class State {
+        Loading,
+        Complete,
+        Failed,
+        Bypassed // Exceeds --cache-max-size or non-200 status: stream pass-through without storing in cache
+    };
+
+    struct ReadResult {
+        std::vector<uint8_t> bytes;
+        bool eof = false;
+        bool has_error = false;
+        int error_code = 502;
+        std::string error_reason;
+    };
+
+    CacheEntry(std::string url,
+               size_t max_cache_size,
+               std::chrono::seconds ttl,
+               BytesDeltaCallback on_bytes_delta,
+               InvalidateCallback on_invalidate);
+
+    ~CacheEntry();
+
+    CacheEntry(const CacheEntry&) = delete;
+    CacheEntry& operator=(const CacheEntry&) = delete;
+
+    // Reader lifecycle
+    void addReader() noexcept;
+    void releaseReader() noexcept;
+    size_t activeReaders() const noexcept { return active_readers_.load(std::memory_order_acquire); }
+
+    uint64_t subscribe(net::EventLoop* loop, std::function<void()> on_update);
+    void unsubscribe(uint64_t sub_id);
+    void updateSubscriberOffset(uint64_t sub_id, size_t offset, bool backpressure_paused);
+
+    // Producer (UpstreamSession) interface
+    void setUpstreamPauseCallback(PauseUpstreamCallback cb);
+    void onUpstreamHeaders(const http::HttpResponseHead& head, std::string serialized_headers);
+    void appendBodyChunk(std::vector<uint8_t>&& chunk);
+    void markComplete();
+    void markError(int status_code, std::string reason);
+    void setUpstreamCancelCallback(CancelUpstreamCallback cb);
+
+    // Consumer (ClientSession) interface
+    std::optional<std::string> getHeadersIfReady() const;
+    ReadResult readFrom(size_t offset, size_t max_bytes) const;
+
+    // Cache metadata & GC inspection
+    const std::string& url() const noexcept { return url_; }
+    size_t accountedBytes() const noexcept { return accounted_bytes_.load(std::memory_order_acquire); }
+    bool isExpired(Clock::time_point now) const;
+    bool isReusableForNewReader(Clock::time_point now) const;
+    bool isBypassed() const;
+
+private:
+    struct Subscriber {
+        uint64_t id = 0;
+        net::EventLoop* loop = nullptr;
+        std::function<void()> on_update;
+        size_t read_offset = 0;
+        bool paused = false;
+    };
+
+    void notifySubscribersLocked(std::vector<std::pair<net::EventLoop*, std::function<void()>>>& out);
+    void dispatchNotifications(std::vector<std::pair<net::EventLoop*, std::function<void()>>>& targets);
+    void updateAccountedBytesLocked(size_t new_accounted);
+    void switchToBypassedLocked(CancelUpstreamCallback& cancel_out);
+    void trimBypassedBufferLocked();
+    void evaluateUpstreamBackpressureLocked();
+
+    const std::string url_;
+    const size_t max_cache_size_;
+    const std::chrono::seconds ttl_;
+    BytesDeltaCallback on_bytes_delta_;
+    InvalidateCallback on_invalidate_;
+
+    mutable std::mutex mutex_;
+    State state_ = State::Loading;
+
+    bool headers_ready_ = false;
+    std::string serialized_headers_;
+    std::string content_type_;
+
+    std::vector<uint8_t> data_;
+    size_t base_offset_ = 0; // Non-zero only when Bypassed trims consumed prefix
+
+    int error_code_ = 502;
+    std::string error_reason_;
+
+    Clock::time_point expires_at_{};
+    std::atomic<size_t> active_readers_{0};
+    std::atomic<size_t> accounted_bytes_{0};
+
+    uint64_t next_sub_id_ = 1;
+    std::vector<Subscriber> subscribers_;
+
+    PauseUpstreamCallback pause_upstream_cb_;
+    CancelUpstreamCallback cancel_upstream_cb_;
+    bool upstream_paused_ = false;
+};
+
+} // namespace proxy::cache
+// ==================== ./cache/CacheGCWorker.cpp ====================
+
+// src/cache/CacheGCWorker.cpp
+#include "cache/CacheGCWorker.hpp"
+
+#include "core/Logger.hpp"
+
+namespace proxy::cache {
+
+    CacheGCWorker::CacheGCWorker(CacheManager& manager) : manager_(manager) {}
+
+    CacheGCWorker::~CacheGCWorker() {
+        stop();
+    }
+
+    void CacheGCWorker::start() {
+        bool expected = false;
+        if (!running_.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
+            return;
+        }
+        thread_ = std::thread([this]() { threadLoop(); });
+    }
+
+    void CacheGCWorker::stop() {
+        bool expected = true;
+        if (!running_.compare_exchange_strong(expected, false, std::memory_order_acq_rel)) {
+            return;
+        }
+        manager_.notifyGcWorker();
+        if (thread_.joinable()) {
+            thread_.join();
+        }
+    }
+
+    void CacheGCWorker::threadLoop() {
+        core::Logger::instance().debug("CacheGCWorker thread started");
+        while (running_.load(std::memory_order_acquire)) {
+            {
+                std::unique_lock<std::mutex> lock(manager_.gcMutex());
+                if (!running_.load(std::memory_order_acquire)) {
+                    break;
+                }
+                manager_.waitForGcTrigger(lock, manager_.timeUntilNextMaintenance());
+            }
+            if (!running_.load(std::memory_order_acquire)) {
+                break;
+            }
+            manager_.runMaintenanceCycle();
+        }
+        core::Logger::instance().debug("CacheGCWorker thread stopped");
+    }
+
+} // namespace proxy::cache
+// ==================== ./cache/CacheGCWorker.hpp ====================
+
+// src/cache/CacheGCWorker.hpp
+#pragma once
+
+#include "cache/CacheManager.hpp"
+
+#include <atomic>
+#include <thread>
+
+namespace proxy::cache {
+
+    class CacheGCWorker {
+    public:
+        explicit CacheGCWorker(CacheManager& manager);
+        ~CacheGCWorker();
+
+        CacheGCWorker(const CacheGCWorker&) = delete;
+        CacheGCWorker& operator=(const CacheGCWorker&) = delete;
+
+        void start();
+        void stop();
+
+    private:
+        void threadLoop();
+
+        CacheManager& manager_;
+        std::atomic<bool> running_{false};
+        std::thread thread_;
+    };
+
+} // namespace proxy::cache
+// ==================== ./cache/CacheManager.cpp ====================
+
+// src/cache/CacheManager.cpp
+#include "cache/CacheManager.hpp"
+
+#include "core/Logger.hpp"
+
+#include <algorithm>
+
+namespace proxy::cache {
+    CacheManager::CacheManager(size_t initial_size, size_t max_size, std::chrono::seconds ttl)
+        : initial_size_(initial_size),
+          max_size_(max_size),
+          ttl_(ttl),
+          allocated_capacity_(initial_size) {
+    }
+
+    CacheManager::LookupResult CacheManager::acquireOrCreate(const std::string& url) {
+        const auto now = CacheEntry::Clock::now();
+
+        std::lock_guard<std::mutex> lock(mutex_);
+        auto it = entries_.find(url);
+        if (it != entries_.end()) {
+            auto& node = it->second;
+            if (node.entry->isReusableForNewReader(now)) {
+                node.entry->addReader();
+                // Move to front of LRU
+                lru_list_.splice(lru_list_.begin(), lru_list_, node.lru_it);
+                core::Logger::instance().debug("Cache HIT / Singleflight join", -1, url);
+                return LookupResult{node.entry, false};
+            }
+
+            // Entry expired or failed -> remove from map so a fresh fetch starts.
+            // Existing active readers keep their shared_ptr<CacheEntry> safely.
+            lru_list_.erase(node.lru_it);
+            entries_.erase(it);
+        }
+
+        auto entry = std::make_shared<CacheEntry>(
+            url,
+            max_size_,
+            ttl_,
+            [this](ssize_t delta) { onEntryBytesDelta(delta); },
+            [this](const std::string& u, CacheEntry* raw) { invalidateEntry(u, raw); });
+
+        entry->addReader();
+        lru_list_.push_front(url);
+        entries_.emplace(url, MapNode{entry, lru_list_.begin()});
+
+        core::Logger::instance().debug("Cache MISS -> starting upstream fetch", -1, url);
+        return LookupResult{std::move(entry), true};
+    }
+
+    void CacheManager::invalidateEntry(const std::string& url, CacheEntry* target) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        auto it = entries_.find(url);
+        if (it != entries_.end() && it->second.entry.get() == target) {
+            lru_list_.erase(it->second.lru_it);
+            entries_.erase(it);
+        }
+    }
+
+    void CacheManager::onEntryBytesDelta(ssize_t delta) {
+        if (delta == 0) {
+            return;
+        }
+
+        size_t current_used = 0;
+        if (delta > 0) {
+            current_used = used_bytes_.fetch_add(static_cast<size_t>(delta), std::memory_order_acq_rel) +
+                           static_cast<size_t>(delta);
+        } else {
+            const size_t dec = static_cast<size_t>(-delta);
+            size_t prev = used_bytes_.load(std::memory_order_acquire);
+            while (true) {
+                size_t next = (prev >= dec) ? (prev - dec) : 0;
+                if (used_bytes_.compare_exchange_weak(prev, next, std::memory_order_acq_rel)) {
+                    current_used = next;
+                    break;
+                }
+            }
+        }
+
+        if (current_used > allocated_capacity_.load(std::memory_order_acquire)) {
+            notifyGcWorker();
+        }
+    }
+
+    void CacheManager::notifyGcWorker() {
+        {
+            std::lock_guard<std::mutex> lock(gc_mutex_);
+            gc_wakeup_flag_ = true;
+        }
+        gc_cv_.notify_one();
+    }
+
+    void CacheManager::waitForGcTrigger(std::unique_lock<std::mutex>& lock, std::chrono::milliseconds timeout) {
+        gc_cv_.wait_for(lock, timeout, [this]() { return gc_wakeup_flag_; });
+        gc_wakeup_flag_ = false;
+    }
+
+    std::chrono::milliseconds CacheManager::timeUntilNextMaintenance() const {
+        // Periodic check interval bounded by TTL so expired entries are reclaimed promptly
+        const auto half_ttl = std::chrono::duration_cast<std::chrono::milliseconds>(ttl_) / 2;
+        return std::clamp(half_ttl, std::chrono::milliseconds(250), std::chrono::milliseconds(2000));
+    }
+
+    void CacheManager::runMaintenanceCycle() {
+        const auto now = CacheEntry::Clock::now();
+        std::vector<std::shared_ptr<CacheEntry> > retired_entries;
+
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+
+            // 1. Dynamic segment expansion up to max_size_ before evicting live entries
+            size_t current_used = used_bytes_.load(std::memory_order_acquire);
+            size_t current_cap = allocated_capacity_.load(std::memory_order_acquire);
+            if (current_used > current_cap && current_cap < max_size_) {
+                size_t next_cap = std::min(max_size_, std::max(current_used, current_cap * 2));
+                allocated_capacity_.store(next_cap, std::memory_order_release);
+                core::Logger::instance().notice(
+                    "Cache segment expanded: " + std::to_string(current_cap) + " -> " +
+                    std::to_string(next_cap) + " bytes (max=" + std::to_string(max_size_) + ")");
+            }
+
+            // 2. Sweep expired entries that have NO active readers
+            for (auto it = entries_.begin(); it != entries_.end();) {
+                auto& entry = it->second.entry;
+                if (entry->isExpired(now) && entry->activeReaders() == 0) {
+                    core::Logger::instance().debug("GC removing expired cache entry", -1, entry->url());
+                    retired_entries.push_back(entry);
+                    lru_list_.erase(it->second.lru_it);
+                    it = entries_.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+
+            // 3. Evict LRU entries with activeReaders() == 0 if memory exceeds allocated capacity
+            current_cap = allocated_capacity_.load(std::memory_order_acquire);
+            size_t tracked_bytes = 0;
+            for (const auto& [u, node]: entries_) {
+                tracked_bytes += node.entry->accountedBytes();
+            }
+
+            auto lru_it = lru_list_.end();
+            while (tracked_bytes > current_cap && lru_it != lru_list_.begin()) {
+                --lru_it;
+                auto map_it = entries_.find(*lru_it);
+                if (map_it == entries_.end()) {
+                    lru_it = lru_list_.erase(lru_it);
+                    continue;
+                }
+                auto& entry = map_it->second.entry;
+                if (entry->activeReaders() == 0) {
+                    const size_t freed = entry->accountedBytes();
+                    core::Logger::instance().debug(
+                        "GC LRU evicting entry (" + std::to_string(freed) + " bytes)", -1, entry->url());
+                    tracked_bytes = (tracked_bytes >= freed) ? (tracked_bytes - freed) : 0;
+                    retired_entries.push_back(entry);
+                    entries_.erase(map_it);
+                    lru_it = lru_list_.erase(lru_it);
+                }
+            }
+        }
+
+        // Destroy retired entries outside mutex_ so CacheEntry::~CacheEntry updates used_bytes_ lock-free
+        retired_entries.clear();
+    }
+}
+
+// ==================== ./cache/CacheManager.hpp ====================
+
+// src/cache/CacheManager.hpp
+#pragma once
+
+#include "cache/CacheEntry.hpp"
+
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstddef>
+#include <list>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <unordered_map>
+
+namespace proxy::cache {
+
+class CacheManager {
+public:
+    struct LookupResult {
+        std::shared_ptr<CacheEntry> entry;
+        bool is_leader = false; // True if caller must start upstream fetch
+    };
+
+    CacheManager(size_t initial_size, size_t max_size, std::chrono::seconds ttl);
+    ~CacheManager() = default;
+
+    CacheManager(const CacheManager&) = delete;
+    CacheManager& operator=(const CacheManager&) = delete;
+
+    // Singleflight lookup/creation for GET requests.
+    LookupResult acquireOrCreate(const std::string& url);
+
+    // Removes an entry from active lookup map (e.g., on upstream error or > max_size).
+    void invalidateEntry(const std::string& url, CacheEntry* target);
+
+    // Invoked by CacheGCWorker background thread.
+    void runMaintenanceCycle();
+    std::chrono::milliseconds timeUntilNextMaintenance() const;
+
+    void notifyGcWorker();
+    void waitForGcTrigger(std::unique_lock<std::mutex>& lock, std::chrono::milliseconds timeout);
+    std::mutex& gcMutex() noexcept { return gc_mutex_; }
+
+    size_t usedBytes() const noexcept { return used_bytes_.load(std::memory_order_acquire); }
+    size_t allocatedCapacity() const noexcept { return allocated_capacity_.load(std::memory_order_acquire); }
+    size_t maxSize() const noexcept { return max_size_; }
+
+private:
+    struct MapNode {
+        std::shared_ptr<CacheEntry> entry;
+        std::list<std::string>::iterator lru_it;
+    };
+
+    void onEntryBytesDelta(ssize_t delta);
+
+    const size_t initial_size_;
+    const size_t max_size_;
+    const std::chrono::seconds ttl_;
+
+    std::atomic<size_t> allocated_capacity_;
+    std::atomic<size_t> used_bytes_{0};
+
+    mutable std::mutex mutex_;
+    std::unordered_map<std::string, MapNode> entries_;
+    std::list<std::string> lru_list_; // Front = most recently used, Back = least recently used
+
+    mutable std::mutex gc_mutex_;
+    std::condition_variable gc_cv_;
+    bool gc_wakeup_flag_ = false;
+};
+
+} // namespace proxy::cache
+// ==================== ./core/Config.cpp ====================
+
+#include "Config.hpp"
+
+#include <algorithm>
+#include <cctype>
+#include <getopt.h>
+#include <iostream>
+#include <stdexcept>
+
+namespace proxy::core {
+    void Config::printHelp(const char* program_name) {
+        std::cout << "Usage: " << program_name << " [OPTIONS]\n\n"
+                << "Multithreaded caching HTTP/1.0 proxy server.\n\n"
+                << "Options:\n"
+                << "  -p, --port <port>                 Listening port (default: 8080)\n"
+                << "  -t, --max-client-threads <num>    Worker thread pool size (default: 4)\n"
+                << "      --cache-initial-size <size>   Initial cache size in bytes or K/M/G (default: 1M)\n"
+                << "      --cache-max-size <size>       Maximum cache size in bytes or K/M/G (default: 10M)\n"
+                << "      --cache-ttl <seconds>         Cache entry TTL in seconds (default: 5)\n"
+                << "  -h, --help                        Show this help message and exit\n";
+    }
+
+    size_t Config::parseSizeWithSuffix(const std::string& raw) {
+        if (raw.empty()) {
+            throw std::invalid_argument("Empty size value");
+        }
+
+        std::string str = raw;
+        // Allow optional trailing 'B' or 'b' (e.g., "10MB" -> "10M")
+        if (str.size() > 1 && (str.back() == 'B' || str.back() == 'b')) {
+            char prev = str[str.size() - 2];
+            if (std::isalpha(static_cast<unsigned char>(prev))) {
+                str.pop_back();
+            }
+        }
+
+        size_t multiplier = 1;
+        char suffix = str.back();
+        if (std::isalpha(static_cast<unsigned char>(suffix))) {
+            switch (std::toupper(static_cast<unsigned char>(suffix))) {
+                case 'K':
+                    multiplier = 1024ULL;
+                    break;
+                case 'M':
+                    multiplier = 1024ULL * 1024ULL;
+                    break;
+                case 'G':
+                    multiplier = 1024ULL * 1024ULL * 1024ULL;
+                    break;
+                default:
+                    throw std::invalid_argument("Invalid size suffix in: " + raw);
+            }
+            str.pop_back();
+        }
+
+        if (str.empty() || !std::all_of(str.begin(), str.end(), [](unsigned char c) { return std::isdigit(c); })) {
+            throw std::invalid_argument("Invalid numeric size value: " + raw);
+        }
+
+        size_t base = std::stoull(str);
+        if (base == 0) {
+            throw std::invalid_argument("Size must be greater than zero: " + raw);
+        }
+
+        return base * multiplier;
+    }
+
+    std::optional<Config> Config::parseArgs(int argc, char* argv[]) {
+        Config cfg;
+
+        enum LongOptId {
+            OPT_CACHE_INIT = 1000,
+            OPT_CACHE_MAX,
+            OPT_CACHE_TTL
+        };
+
+        const option long_opts[] = {
+            {"port", required_argument, nullptr, 'p'},
+            {"max-client-threads", required_argument, nullptr, 't'},
+            {"cache-initial-size", required_argument, nullptr, OPT_CACHE_INIT},
+            {"cache-max-size", required_argument, nullptr, OPT_CACHE_MAX},
+            {"cache-ttl", required_argument, nullptr, OPT_CACHE_TTL},
+            {"help", no_argument, nullptr, 'h'},
+            {nullptr, 0, nullptr, 0}
+        };
+
+        optind = 1;
+        int opt = 0;
+        while ((opt = getopt_long(argc, argv, "p:t:h", long_opts, nullptr)) != -1) {
+            switch (opt) {
+                case 'p': {
+                    int p = std::stoi(optarg);
+                    if (p <= 0 || p > 65535) {
+                        throw std::invalid_argument("Port must be in range 1..65535");
+                    }
+                    cfg.port = static_cast<uint16_t>(p);
+                    break;
+                }
+                case 't': {
+                    long threads = std::stol(optarg);
+                    if (threads <= 0 || threads > 1024) {
+                        throw std::invalid_argument("max-client-threads must be in range 1..1024");
+                    }
+                    cfg.max_client_threads = static_cast<size_t>(threads);
+                    break;
+                }
+                case OPT_CACHE_INIT:
+                    cfg.cache_initial_size = parseSizeWithSuffix(optarg);
+                    break;
+                case OPT_CACHE_MAX:
+                    cfg.cache_max_size = parseSizeWithSuffix(optarg);
+                    break;
+                case OPT_CACHE_TTL: {
+                    std::string val = optarg;
+                    if (!val.empty() && (val.back() == 's' || val.back() == 'S')) {
+                        val.pop_back();
+                    }
+                    long ttl = std::stol(val);
+                    if (ttl <= 0) {
+                        throw std::invalid_argument("cache-ttl must be positive");
+                    }
+                    cfg.cache_ttl_seconds = static_cast<uint32_t>(ttl);
+                    break;
+                }
+                case 'h':
+                    printHelp(argv[0]);
+                    return std::nullopt;
+                default:
+                    throw std::invalid_argument("Unknown or malformed CLI option");
+            }
+        }
+
+        if (optind < argc) {
+            throw std::invalid_argument(std::string("Unexpected positional argument: ") + argv[optind]);
+        }
+
+        if (cfg.cache_initial_size > cfg.cache_max_size) {
+            throw std::invalid_argument("cache-initial-size cannot exceed cache-max-size");
+        }
+
+        return cfg;
+    }
+}
+
+// ==================== ./core/Config.hpp ====================
+
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <optional>
+#include <string>
+
+namespace proxy::core {
+
+    struct Config {
+        uint16_t port = 8080;
+        size_t max_client_threads = 4;
+        size_t cache_initial_size = 1024 * 1024;       // 1 MiB
+        size_t cache_max_size = 10 * 1024 * 1024;      // 10 MiB
+        uint32_t cache_ttl_seconds = 5;
+        int listen_backlog = 128;
+        size_t max_active_sessions = 1024;
+
+        static std::optional<Config> parseArgs(int argc, char* argv[]);
+        static void printHelp(const char* program_name);
+        static size_t parseSizeWithSuffix(const std::string& value);
+    };
+
+}
+// ==================== ./core/Logger.cpp ====================
+
+#include "Logger.hpp"
+
+#include <chrono>
+#include <ctime>
+#include <iomanip>
+#include <iostream>
+#include <sstream>
+#include <thread>
+
+namespace proxy::core {
+    Logger& Logger::instance() {
+        static Logger inst;
+        return inst;
+    }
+
+    void Logger::setMinLevel(LogLevel level) {
+        min_level_.store(level, std::memory_order_relaxed);
+    }
+
+    LogLevel Logger::minLevel() const noexcept {
+        return min_level_.load(std::memory_order_relaxed);
+    }
+
+    const char* Logger::levelToString(LogLevel level) noexcept {
+        switch (level) {
+            case LogLevel::DEBUG: return "DEBUG";
+            case LogLevel::LOG: return "LOG";
+            case LogLevel::NOTICE: return "NOTICE";
+            case LogLevel::WARN: return "WARN";
+            case LogLevel::ERROR: return "ERROR";
+        }
+        return "UNKNOWN";
+    }
+
+    void Logger::log(LogLevel level,
+                     std::string_view message,
+                     int socket_fd,
+                     std::string_view url) {
+        if (level < min_level_.load(std::memory_order_relaxed)) {
+            return;
+        }
+
+        const auto now = std::chrono::system_clock::now();
+        const auto time_t_now = std::chrono::system_clock::to_time_t(now);
+        const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            now.time_since_epoch()) % 1000;
+
+        std::tm tm_buf{};
+        localtime_r(&time_t_now, &tm_buf);
+
+        std::ostringstream oss;
+        oss << std::put_time(&tm_buf, "%Y-%m-%d %H:%M:%S")
+                << '.' << std::setfill('0') << std::setw(3) << ms.count()
+                << " [" << levelToString(level) << "]"
+                << " [tid:" << std::this_thread::get_id() << "]";
+
+        if (socket_fd >= 0) {
+            oss << " [fd:" << socket_fd << "]";
+        }
+        if (!url.empty()) {
+            oss << " [url:" << url << "]";
+        }
+        oss << " " << message << '\n';
+
+        const std::string line = oss.str();
+
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (level >= LogLevel::WARN) {
+            std::cerr << line;
+            std::cerr.flush();
+        } else {
+            std::cout << line;
+            std::cout.flush();
+        }
+    }
+}
+
+// ==================== ./core/Logger.hpp ====================
+
+#pragma once
+
+#include <atomic>
+#include <mutex>
+#include <string>
+#include <string_view>
+
+namespace proxy::core {
+
+    enum class LogLevel {
+        DEBUG = 0,
+        LOG = 1,
+        NOTICE = 2,
+        WARN = 3,
+        ERROR = 4
+    };
+
+    class Logger {
+    public:
+        static Logger& instance();
+
+        void setMinLevel(LogLevel level);
+        LogLevel minLevel() const noexcept;
+
+        void log(LogLevel level,
+                 std::string_view message,
+                 int socket_fd = -1,
+                 std::string_view url = "");
+
+        void debug(std::string_view msg, int fd = -1, std::string_view url = "") {
+            log(LogLevel::DEBUG, msg, fd, url);
+        }
+        void info(std::string_view msg, int fd = -1, std::string_view url = "") {
+            log(LogLevel::LOG, msg, fd, url);
+        }
+        void notice(std::string_view msg, int fd = -1, std::string_view url = "") {
+            log(LogLevel::NOTICE, msg, fd, url);
+        }
+        void warn(std::string_view msg, int fd = -1, std::string_view url = "") {
+            log(LogLevel::WARN, msg, fd, url);
+        }
+        void error(std::string_view msg, int fd = -1, std::string_view url = "") {
+            log(LogLevel::ERROR, msg, fd, url);
+        }
+
+    private:
+        Logger() = default;
+        static const char* levelToString(LogLevel level) noexcept;
+
+        std::atomic<LogLevel> min_level_{LogLevel::DEBUG};
+        mutable std::mutex mutex_;
+    };
+
+} // namespace proxy::core
+// ==================== ./core/ProxyServer.cpp ====================
+
+#include "core/ProxyServer.hpp"
+
+#include "core/Logger.hpp"
+#include "http/HttpBuilder.hpp"
+#include <sys/resource.h>
+#include <algorithm>
+#include <csignal>
+#include <sys/socket.h>
+
+namespace proxy::core {
+    ProxyServer::ProxyServer(const Config& config)
+        : config_(config),
+          listener_(net::Socket::createTcpListener(config_.port, config_.listen_backlog)),
+          cache_manager_(config_.cache_initial_size,
+                         config_.cache_max_size,
+                         std::chrono::seconds(config_.cache_ttl_seconds)),
+          cache_gc_worker_(cache_manager_),
+          worker_sessions_(config_.max_client_threads) {
+        rlimit rl{};
+        if (::getrlimit(RLIMIT_NOFILE, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY) {
+            size_t safe_cap = 32;
+            constexpr rlim_t kReservedFds = 64;
+            if (rl.rlim_cur > kReservedFds) {
+                const size_t available = rl.rlim_cur - kReservedFds;
+                safe_cap = std::max(static_cast<size_t>(32), available / 2);
+            }
+
+            config_.max_active_sessions = std::min(config_.max_active_sessions, safe_cap);
+        }
+        cache_gc_worker_.start();
+
+        upstream_thread_ = std::thread([this]() {
+            upstream_loop_.run();
+        });
+
+        worker_loops_.reserve(config_.max_client_threads);
+        worker_threads_.reserve(config_.max_client_threads);
+
+        for (size_t i = 0; i < config_.max_client_threads; ++i) {
+            auto loop = std::make_unique<net::EventLoop>();
+            net::EventLoop* loop_ptr = loop.get();
+            worker_loops_.push_back(std::move(loop));
+            worker_threads_.emplace_back([loop_ptr]() {
+                loop_ptr->run();
+            });
+        }
+    }
+
+    ProxyServer::~ProxyServer() {
+        gracefulShutdown();
+    }
+
+    void ProxyServer::run() {
+        auto& log = Logger::instance();
+        log.notice("Caching HTTP proxy listening on port " + std::to_string(config_.port) +
+                   " (client_threads=" + std::to_string(config_.max_client_threads) +
+                   ", cache_init=" + std::to_string(config_.cache_initial_size) +
+                   ", cache_max=" + std::to_string(config_.cache_max_size) +
+                   ", ttl=" + std::to_string(config_.cache_ttl_seconds) + "s)",
+                   listener_.fd());
+
+        acceptor_loop_.addFd(listener_.fd(), POLLIN, [this](short returned_events) {
+            if (returned_events & POLLIN) {
+                handleAccept();
+            }
+        });
+
+        acceptor_loop_.addFd(signal_handler_.fd(), POLLIN, [this](short returned_events) {
+            if (returned_events & POLLIN) {
+                int sig = signal_handler_.readSignal();
+                if (sig == SIGINT || sig == SIGTERM) {
+                    Logger::instance().notice(
+                        std::string("Received shutdown signal (") +
+                        (sig == SIGINT ? "SIGINT" : "SIGTERM") + ")");
+                    acceptor_loop_.stop();
+                }
+            }
+        });
+
+        acceptor_loop_.run();
+        gracefulShutdown();
+    }
+
+    void ProxyServer::rejectWith503(net::Socket client_sock, const std::string& client_addr) {
+        Logger::instance().warn(
+            "Active session limit reached (" + std::to_string(config_.max_active_sessions) +
+            "), rejecting client " + client_addr + " with 503 Service Unavailable",
+            client_sock.fd());
+
+        const std::string resp = http::HttpBuilder::serviceUnavailable(
+            "Maximum concurrent session limit reached. Please retry later.");
+        ssize_t sent = ::send(client_sock.fd(), resp.data(), resp.size(), MSG_NOSIGNAL);
+        (void) sent;
+        client_sock.close();
+    }
+
+    void ProxyServer::registerSession(size_t worker_idx, const std::shared_ptr<net::ClientSession>& session) {
+        std::lock_guard<std::mutex> lock(sessions_mutex_);
+        worker_sessions_[worker_idx].insert(session);
+    }
+
+    void ProxyServer::unregisterSession(size_t worker_idx, const std::shared_ptr<net::ClientSession>& session) {
+        bool all_drained = false;
+        {
+            std::lock_guard<std::mutex> lock(sessions_mutex_);
+            if (session) {
+                worker_sessions_[worker_idx].erase(session);
+            }
+            if (active_sessions_count_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                all_drained = true;
+            }
+        }
+        if (all_drained) {
+            sessions_drained_cv_.notify_all();
+        }
+    }
+
+    void ProxyServer::registerUpstream(const std::shared_ptr<net::UpstreamSession>& upstream) {
+        std::lock_guard<std::mutex> lock(upstream_sessions_mutex_);
+        std::erase_if(active_upstreams_,
+                      [](const auto& weak_up) { return weak_up.expired(); });
+        active_upstreams_.push_back(upstream);
+    }
+
+    void ProxyServer::handleAccept() {
+        while (!shutting_down_.load(std::memory_order_acquire)) {
+            std::string client_addr;
+            std::optional<net::Socket> client_opt;
+            try {
+                client_opt = listener_.acceptClient(&client_addr);
+            } catch (const std::exception& ex) {
+                Logger::instance().error(std::string("acceptClient failed: ") + ex.what(), listener_.fd());
+                break;
+            }
+
+            if (!client_opt.has_value()) {
+                break;
+            }
+
+            net::Socket client_sock = std::move(*client_opt);
+
+            if (active_sessions_count_.load(std::memory_order_acquire) >= config_.max_active_sessions) {
+                rejectWith503(std::move(client_sock), client_addr);
+                continue;
+            }
+
+            const size_t worker_idx = next_worker_.fetch_add(1, std::memory_order_relaxed) % worker_loops_.size();
+            net::EventLoop& target_loop = *worker_loops_[worker_idx];
+
+            active_sessions_count_.fetch_add(1, std::memory_order_acq_rel);
+
+            auto shared_sock = std::make_shared<net::Socket>(std::move(client_sock));
+            target_loop.post([this, worker_idx, &target_loop, shared_sock, addr = std::move(client_addr)]() mutable {
+                if (shutting_down_.load(std::memory_order_acquire)) {
+                    shared_sock->close();
+                    unregisterSession(worker_idx, nullptr);
+                    return;
+                }
+
+                auto weak_holder = std::make_shared<std::weak_ptr<net::ClientSession> >();
+                auto session = std::make_shared<net::ClientSession>(
+                    target_loop,
+                    upstream_loop_,
+                    dns_resolver_,
+                    cache_manager_,
+                    std::move(*shared_sock),
+                    std::move(addr),
+                    [this, worker_idx, weak_holder]() {
+                        unregisterSession(worker_idx, weak_holder->lock());
+                    },
+                    [this](const std::shared_ptr<net::UpstreamSession>& upstream) {
+                        registerUpstream(upstream);
+                    });
+                *weak_holder = session;
+
+                registerSession(worker_idx, session);
+                session->start();
+            });
+        }
+    }
+
+    void ProxyServer::gracefulShutdown() {
+        bool expected = false;
+        if (!shutting_down_.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
+            return;
+        }
+
+        auto& log = Logger::instance();
+
+        // 1. Stop accepting new connections
+        if (listener_.valid()) {
+            acceptor_loop_.removeFd(listener_.fd());
+            listener_.close();
+        }
+        acceptor_loop_.removeFd(signal_handler_.fd());
+
+        // 2. Force-close all active client sessions
+        for (size_t i = 0; i < worker_loops_.size(); ++i) {
+            worker_loops_[i]->post([this, i]() {
+                std::vector<std::shared_ptr<net::ClientSession> > snapshot;
+                {
+                    std::lock_guard<std::mutex> lock(sessions_mutex_);
+                    snapshot.assign(worker_sessions_[i].begin(), worker_sessions_[i].end());
+                }
+                for (auto& sess: snapshot) {
+                    sess->forceClose();
+                }
+            });
+        }
+
+        {
+            std::unique_lock<std::mutex> lock(sessions_mutex_);
+            sessions_drained_cv_.wait(lock, [this]() {
+                return active_sessions_count_.load(std::memory_order_acquire) == 0;
+            });
+        }
+        log.notice("All connections closed");
+
+        // 3. Stop GC worker and DNS resolver before tearing down event loops
+        cache_gc_worker_.stop();
+        dns_resolver_.stop();
+
+        // 4. Cancel any background upstream fetches and stop upstream loop
+        upstream_loop_.post([this]() {
+            std::lock_guard<std::mutex> lock(upstream_sessions_mutex_);
+            for (auto& weak_up: active_upstreams_) {
+                if (auto up = weak_up.lock()) {
+                    up->cancel();
+                }
+            }
+            active_upstreams_.clear();
+        });
+
+        upstream_loop_.stop();
+        if (upstream_thread_.joinable()) {
+            upstream_thread_.join();
+        }
+
+        // 5. Stop and join all client worker loops
+        for (auto& loop: worker_loops_) {
+            loop->stop();
+        }
+        for (auto& t: worker_threads_) {
+            if (t.joinable()) {
+                t.join();
+            }
+        }
+        log.notice("All threads have finished");
+        log.notice("Proxy finished");
+    }
+}
+
+// ==================== ./core/ProxyServer.hpp ====================
+
+#pragma once
+
+#include "cache/CacheGCWorker.hpp"
+#include "cache/CacheManager.hpp"
+#include "core/Config.hpp"
+#include "core/SignalHandler.hpp"
+#include "net/ClientSession.hpp"
+#include "net/EventLoop.hpp"
+#include "net/Socket.hpp"
+#include "net/UpstreamSession.hpp"
+#include "net/DnsResolver.hpp"
+
+#include <atomic>
+#include <condition_variable>
+#include <cstddef>
+#include <memory>
+#include <mutex>
+#include <thread>
+#include <unordered_set>
+#include <vector>
+
+namespace proxy::core {
+    class ProxyServer {
+    public:
+        explicit ProxyServer(const Config &config);
+
+        ~ProxyServer();
+
+        ProxyServer(const ProxyServer &) = delete;
+
+        ProxyServer &operator=(const ProxyServer &) = delete;
+
+        void run();
+
+    private:
+        void handleAccept();
+
+        void rejectWith503(net::Socket client_sock, const std::string &client_addr);
+
+        void registerSession(size_t worker_idx, const std::shared_ptr<net::ClientSession> &session);
+
+        void unregisterSession(size_t worker_idx, const std::shared_ptr<net::ClientSession> &session);
+
+        void registerUpstream(const std::shared_ptr<net::UpstreamSession> &upstream);
+
+        void gracefulShutdown();
+
+        Config config_;
+        SignalHandler signal_handler_;
+        net::EventLoop acceptor_loop_;
+        net::Socket listener_;
+
+        cache::CacheManager cache_manager_;
+        cache::CacheGCWorker cache_gc_worker_;
+
+        net::EventLoop upstream_loop_;
+        std::thread upstream_thread_;
+
+        std::vector<std::unique_ptr<net::EventLoop> > worker_loops_;
+        std::vector<std::thread> worker_threads_;
+
+        std::atomic<size_t> next_worker_{0};
+        std::atomic<size_t> active_sessions_count_{0};
+        std::atomic<bool> shutting_down_{false};
+
+        std::mutex sessions_mutex_;
+        std::condition_variable sessions_drained_cv_;
+        std::vector<std::unordered_set<std::shared_ptr<net::ClientSession> > > worker_sessions_;
+
+        std::mutex upstream_sessions_mutex_;
+        std::vector<std::weak_ptr<net::UpstreamSession> > active_upstreams_;
+        net::DnsResolver dns_resolver_{4};
+
+
+    };
+}
+
+// ==================== ./core/SignalHandler.cpp ====================
+
+#include "SignalHandler.hpp"
+
+#include <cerrno>
+#include <csignal>
+#include <cstring>
+#include <sys/signalfd.h>
+#include <system_error>
+#include <unistd.h>
+
+namespace proxy::core {
+
+    namespace {
+        sigset_t createTerminationMask() {
+            sigset_t mask;
+            sigemptyset(&mask);
+            sigaddset(&mask, SIGINT);
+            sigaddset(&mask, SIGTERM);
+            return mask;
+        }
+    }
+
+    void SignalHandler::blockTerminationSignals() {
+        // Also ignore SIGPIPE so broken client/upstream sockets return EPIPE instead of killing the process.
+        struct sigaction sa{};
+        sa.sa_handler = SIG_IGN;
+        sigemptyset(&sa.sa_mask);
+        if (sigaction(SIGPIPE, &sa, nullptr) != 0) {
+            throw std::system_error(errno, std::generic_category(), "sigaction(SIGPIPE)");
+        }
+
+        sigset_t mask = createTerminationMask();
+        int rc = pthread_sigmask(SIG_BLOCK, &mask, nullptr);
+        if (rc != 0) {
+            throw std::system_error(rc, std::generic_category(), "pthread_sigmask");
+        }
+    }
+
+    SignalHandler::SignalHandler() {
+        sigset_t mask = createTerminationMask();
+        sfd_ = signalfd(-1, &mask, SFD_NONBLOCK | SFD_CLOEXEC);
+        if (sfd_ < 0) {
+            throw std::system_error(errno, std::generic_category(), "signalfd");
+        }
+    }
+
+    SignalHandler::~SignalHandler() {
+        if (sfd_ >= 0) {
+            ::close(sfd_);
+            sfd_ = -1;
+        }
+    }
+
+    int SignalHandler::readSignal() {
+        signalfd_siginfo info{};
+        ssize_t n = ::read(sfd_, &info, sizeof(info));
+        if (n < 0) {
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                return -1;
+            }
+            throw std::system_error(errno, std::generic_category(), "read(signalfd)");
+        }
+        if (n != sizeof(info)) {
+            return -1;
+        }
+        return static_cast<int>(info.ssi_signo);
+    }
+
+}
+// ==================== ./core/SignalHandler.hpp ====================
+
+#pragma once
+
+namespace proxy::core {
+
+    class SignalHandler {
+    public:
+        // Must be called in main() BEFORE spawning any worker threads.
+        static void blockTerminationSignals();
+
+        SignalHandler();
+        ~SignalHandler();
+
+        SignalHandler(const SignalHandler&) = delete;
+        SignalHandler& operator=(const SignalHandler&) = delete;
+
+        int fd() const noexcept { return sfd_; }
+
+        // Drains pending signal info; returns signal number (SIGINT/SIGTERM) or -1 if EAGAIN.
+        int readSignal();
+
+    private:
+        int sfd_ = -1;
+    };
+
+} // namespace proxy::core
+// ==================== ./http/HttpBuilder.cpp ====================
+
+#include "http/HttpBuilder.hpp"
+
+namespace proxy::http {
+
+    std::string_view HttpBuilder::statusText(int status_code) noexcept {
+        switch (status_code) {
+            case 400: return "Bad Request";
+            case 500: return "Internal Server Error";
+            case 502: return "Bad Gateway";
+            case 503: return "Service Unavailable";
+            case 504: return "Gateway Timeout";
+            default:  return "Error";
+        }
+    }
+
+    std::string HttpBuilder::buildErrorResponse(int status_code, std::string_view details) {
+        const std::string_view reason = statusText(status_code);
+
+        std::string body;
+        body.reserve(reason.size() + details.size() + 32);
+        body += std::to_string(status_code);
+        body += ' ';
+        body += reason;
+        body += "\n";
+        body += details;
+        body += "\n";
+
+        std::string resp;
+        resp.reserve(body.size() + 160);
+        resp += "HTTP/1.0 ";
+        resp += std::to_string(status_code);
+        resp += ' ';
+        resp += reason;
+        resp += "\r\n";
+        resp += "Content-Type: text/plain; charset=utf-8\r\n";
+        resp += "Content-Length: " + std::to_string(body.size()) + "\r\n";
+        resp += "Connection: close\r\n\r\n";
+        resp += body;
+
+        return resp;
+    }
+
+}
+// ==================== ./http/HttpBuilder.hpp ====================
+
+#pragma once
+
+#include <string>
+#include <string_view>
+
+namespace proxy::http {
+    class HttpBuilder {
+    public:
+        static std::string buildErrorResponse(int status_code, std::string_view details);
+
+        static std::string badRequest(std::string_view details = "Malformed HTTP request.") {
+            return buildErrorResponse(400, details);
+        }
+
+        static std::string internalServerError(std::string_view details = "Internal proxy error.") {
+            return buildErrorResponse(500, details);
+        }
+
+        static std::string badGateway(std::string_view details = "Upstream server error.") {
+            return buildErrorResponse(502, details);
+        }
+
+        static std::string serviceUnavailable(std::string_view details = "Proxy connection queue is full.") {
+            return buildErrorResponse(503, details);
+        }
+
+        static std::string gatewayTimeout(std::string_view details = "Upstream server timed out.") {
+            return buildErrorResponse(504, details);
+        }
+
+    private:
+        static std::string_view statusText(int status_code) noexcept;
+    };
+}
+
+// ==================== ./http/HttpParser.cpp ====================
+
+#include "http/HttpParser.hpp"
+
+#include <algorithm>
+#include <cctype>
+#include <charconv>
+#include <string_view>
+
+namespace proxy::http {
+    namespace {
+        std::string_view trimStringView(std::string_view sv) {
+            while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t')) {
+                sv.remove_prefix(1);
+            }
+            while (!sv.empty() && (sv.back() == ' ' || sv.back() == '\t' || sv.back() == '\r')) {
+                sv.remove_suffix(1);
+            }
+            return sv;
+        }
+
+        std::string toLowerCase(std::string_view sv) {
+            std::string out(sv);
+            std::transform(out.begin(), out.end(), out.begin(), [](unsigned char c) {
+                return static_cast<char>(std::tolower(c));
+            });
+            return out;
+        }
+
+        bool stringViewEquals(std::string_view a, std::string_view b) {
+            if (a.size() != b.size()) {
+                return false;
+            }
+            for (size_t i = 0; i < a.size(); ++i) {
+                if (std::tolower(static_cast<unsigned char>(a[i])) !=
+                    std::tolower(static_cast<unsigned char>(b[i]))) {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        bool isHopByHopHeader(std::string_view name) {
+            return stringViewEquals(name, "Connection") ||
+                   stringViewEquals(name, "Proxy-Connection") ||
+                   stringViewEquals(name, "Keep-Alive");
+        }
+
+        bool parsePort(std::string_view sv, uint16_t& port_out) {
+            if (sv.empty()) {
+                return false;
+            }
+            uint32_t val = 0;
+            auto [ptr, ec] = std::from_chars(sv.data(), sv.data() + sv.size(), val);
+            if (ec != std::errc{} || ptr != sv.data() + sv.size() || val == 0 || val > 65535) {
+                return false;
+            }
+            port_out = static_cast<uint16_t>(val);
+            return true;
+        }
+    }
+
+    ParseResult HttpRequestParser::feed(const char* data, size_t len) {
+        if (complete_) {
+            return ParseResult::Complete;
+        }
+
+        buffer_.append(data, len);
+        const size_t header_end = buffer_.find("\r\n\r\n");
+        if (header_end == std::string::npos) {
+            if (buffer_.size() > kMaxHeaderBytes) {
+                return ParseResult::Error400;
+            }
+            return ParseResult::Incomplete;
+        }
+        if (header_end > kMaxHeaderBytes) {
+            return ParseResult::Error400;
+        }
+
+        std::string_view block(buffer_.data(), header_end);
+        const size_t first_crlf = block.find("\r\n");
+        if (first_crlf == std::string_view::npos) {
+            return ParseResult::Error400;
+        }
+
+        if (!parseRequestLine(block.substr(0, first_crlf))) {
+            return ParseResult::Error400;
+        }
+
+        size_t pos = first_crlf + 2;
+        while (pos < block.size()) {
+            const size_t next_crlf = block.find("\r\n", pos);
+            std::string_view line = (next_crlf == std::string_view::npos)
+                                        ? block.substr(pos)
+                                        : block.substr(pos, next_crlf - pos);
+            pos = (next_crlf == std::string_view::npos) ? block.size() : next_crlf + 2;
+
+            if (line.empty()) {
+                continue;
+            }
+
+            const size_t colon = line.find(':');
+            if (colon == std::string_view::npos || colon == 0) {
+                return ParseResult::Error400;
+            }
+
+            std::string_view name = trimStringView(line.substr(0, colon));
+            std::string_view value = trimStringView(line.substr(colon + 1));
+            if (name.empty()) {
+                return ParseResult::Error400;
+            }
+
+            if (stringViewEquals(name, "Host") && request_.host.empty()) {
+                if (!parseHostPort(value)) {
+                    return ParseResult::Error400;
+                }
+            }
+
+            request_.headers.push_back(HttpHeader{std::string(name), std::string(value)});
+        }
+
+        if (request_.host.empty()) {
+            return ParseResult::Error400;
+        }
+
+        finalizeCanonicalUrl();
+        complete_ = true;
+        buffer_.clear();
+        buffer_.shrink_to_fit();
+        return ParseResult::Complete;
+    }
+
+    bool HttpRequestParser::parseRequestLine(std::string_view line) {
+        const size_t sp1 = line.find(' ');
+        if (sp1 == std::string_view::npos) {
+            return false;
+        }
+        const size_t sp2 = line.find(' ', sp1 + 1);
+        if (sp2 == std::string_view::npos) {
+            return false;
+        }
+
+        std::string_view method = line.substr(0, sp1);
+        std::string_view target = line.substr(sp1 + 1, sp2 - (sp1 + 1));
+        std::string_view version = trimStringView(line.substr(sp2 + 1));
+
+        if (method != "GET") {
+            return false;
+        }
+        if (version != "HTTP/1.0") {
+            return false;
+        }
+
+        request_.method = HttpMethod::GET;
+        request_.method_str = "GET";
+        return parseTargetUri(target);
+    }
+
+    bool HttpRequestParser::parseTargetUri(std::string_view target) {
+        if (target.empty()) {
+            return false;
+        }
+
+        // Origin-form: GET /index.html HTTP/1.0 (host will be read from Host header)
+        if (target.front() == '/') {
+            request_.path = std::string(target);
+            return true;
+        }
+
+        // Absolute-form: GET http://example.com:8080/path HTTP/1.0
+        constexpr std::string_view kHttpPrefix = "http://";
+        if (target.size() <= kHttpPrefix.size() || !stringViewEquals(target.substr(0, kHttpPrefix.size()), kHttpPrefix)) {
+            return false;
+        }
+
+        std::string_view rest = target.substr(kHttpPrefix.size());
+        const size_t slash = rest.find('/');
+        std::string_view authority = (slash == std::string_view::npos) ? rest : rest.substr(0, slash);
+        request_.path = (slash == std::string_view::npos) ? "/" : std::string(rest.substr(slash));
+
+        return parseHostPort(authority);
+    }
+
+    bool HttpRequestParser::parseHostPort(std::string_view authority) {
+        authority = trimStringView(authority);
+        if (authority.empty()) {
+            return false;
+        }
+
+        // IPv6 literal in brackets: [::1]:8080
+        if (authority.front() == '[') {
+            const size_t close_bracket = authority.find(']');
+            if (close_bracket == std::string_view::npos || close_bracket == 1) {
+                return false;
+            }
+            request_.host = toLowerCase(authority.substr(1, close_bracket - 1));
+            if (close_bracket + 1 < authority.size()) {
+                if (authority[close_bracket + 1] != ':') {
+                    return false;
+                }
+                if (!parsePort(authority.substr(close_bracket + 2), request_.port)) {
+                    return false;
+                }
+            } else {
+                request_.port = 80;
+            }
+            return true;
+        }
+
+        const size_t colon = authority.find(':');
+        if (colon != std::string_view::npos) {
+            if (colon == 0) {
+                return false;
+            }
+            request_.host = toLowerCase(authority.substr(0, colon));
+            if (!parsePort(authority.substr(colon + 1), request_.port)) {
+                return false;
+            }
+        } else {
+            request_.host = toLowerCase(authority);
+            request_.port = 80;
+        }
+
+        return !request_.host.empty();
+    }
+
+    void HttpRequestParser::finalizeCanonicalUrl() {
+        if (request_.port == 80) {
+            request_.host_header = request_.host;
+            request_.canonical_url = "http://" + request_.host + request_.path;
+        } else {
+            request_.host_header = request_.host + ":" + std::to_string(request_.port);
+            request_.canonical_url = "http://" + request_.host_header + request_.path;
+        }
+    }
+
+    std::string HttpRequestParser::serializeForUpstream() const {
+        std::string out;
+        out.reserve(256);
+
+        out += "GET ";
+        out += request_.path;
+        out += " HTTP/1.0\r\n";
+
+        out += "Host: ";
+        out += request_.host_header;
+        out += "\r\n";
+
+        for (const auto& h: request_.headers) {
+            if (stringViewEquals(h.name, "Host") || isHopByHopHeader(h.name)) {
+                continue;
+            }
+            out += h.name;
+            out += ": ";
+            out += h.value;
+            out += "\r\n";
+        }
+
+        out += "Connection: close\r\n\r\n";
+        return out;
+    }
+
+    // ===================== HttpResponseParser =====================
+
+    ParseResult HttpResponseParser::feed(const char* data, size_t len) {
+        if (complete_) {
+            return ParseResult::Complete;
+        }
+
+        buffer_.append(data, len);
+        const size_t header_end = buffer_.find("\r\n\r\n");
+        if (header_end == std::string::npos) {
+            if (buffer_.size() > kMaxHeaderBytes) {
+                return ParseResult::Error502;
+            }
+            return ParseResult::Incomplete;
+        }
+        if (header_end > kMaxHeaderBytes) {
+            return ParseResult::Error502;
+        }
+
+        std::string_view block(buffer_.data(), header_end);
+        const size_t first_crlf = block.find("\r\n");
+        if (first_crlf == std::string_view::npos) {
+            return ParseResult::Error502;
+        }
+
+        if (!parseStatusLine(block.substr(0, first_crlf))) {
+            return ParseResult::Error502;
+        }
+
+        size_t pos = first_crlf + 2;
+        while (pos < block.size()) {
+            const size_t next_crlf = block.find("\r\n", pos);
+            std::string_view line = (next_crlf == std::string_view::npos)
+                                        ? block.substr(pos)
+                                        : block.substr(pos, next_crlf - pos);
+            pos = (next_crlf == std::string_view::npos) ? block.size() : next_crlf + 2;
+
+            if (line.empty()) {
+                continue;
+            }
+
+            const size_t colon = line.find(':');
+            if (colon == std::string_view::npos || colon == 0) {
+                return ParseResult::Error502;
+            }
+
+            std::string_view name = trimStringView(line.substr(0, colon));
+            std::string_view value = trimStringView(line.substr(colon + 1));
+
+            if (stringViewEquals(name, "Content-Length")) {
+                size_t cl = 0;
+                auto [ptr, ec] = std::from_chars(value.data(), value.data() + value.size(), cl);
+                if (ec != std::errc{} || ptr != value.data() + value.size()) {
+                    return ParseResult::Error502;
+                }
+                head_.content_length = cl;
+            } else if (stringViewEquals(name, "Content-Type")) {
+                head_.content_type = std::string(value);
+            }
+
+            head_.headers.push_back(HttpHeader{std::string(name), std::string(value)});
+        }
+
+        const size_t body_start = header_end + 4;
+        if (body_start < buffer_.size()) {
+            body_remainder_.assign(
+                reinterpret_cast<const uint8_t *>(buffer_.data() + body_start),
+                reinterpret_cast<const uint8_t *>(buffer_.data() + buffer_.size()));
+        }
+
+        complete_ = true;
+        buffer_.clear();
+        buffer_.shrink_to_fit();
+        return ParseResult::Complete;
+    }
+
+    bool HttpResponseParser::parseStatusLine(std::string_view line) {
+        const size_t sp1 = line.find(' ');
+        if (sp1 == std::string_view::npos) {
+            return false;
+        }
+
+        std::string_view version = line.substr(0, sp1);
+        if (version != "HTTP/1.0") {
+            return false;
+        }
+        head_.http_version = std::string(version);
+
+        std::string_view rest = trimStringView(line.substr(sp1 + 1));
+        const size_t sp2 = rest.find(' ');
+        std::string_view code_sv = (sp2 == std::string_view::npos) ? rest : rest.substr(0, sp2);
+
+        int code = 0;
+        auto [ptr, ec] = std::from_chars(code_sv.data(), code_sv.data() + code_sv.size(), code);
+        if (ec != std::errc{} || ptr != code_sv.data() + code_sv.size() || code < 100 || code > 599) {
+            return false;
+        }
+
+        head_.status_code = code;
+        head_.status_text = (sp2 == std::string_view::npos)
+                                ? ""
+                                : std::string(trimStringView(rest.substr(sp2 + 1)));
+        return true;
+    }
+
+    std::string HttpResponseParser::serializeHeadersForClient() const {
+        std::string out;
+        out.reserve(512);
+
+        out += "HTTP/1.0 ";
+        out += std::to_string(head_.status_code);
+        if (!head_.status_text.empty()) {
+            out += ' ';
+            out += head_.status_text;
+        }
+        out += "\r\n";
+
+        for (const auto& h: head_.headers) {
+            if (isHopByHopHeader(h.name)) {
+                continue;
+            }
+            out += h.name;
+            out += ": ";
+            out += h.value;
+            out += "\r\n";
+        }
+
+        out += "Connection: close\r\n\r\n";
+        return out;
+    }
+}
+
+// ==================== ./http/HttpParser.hpp ====================
+
+#pragma once
+
+#include "http/HttpTypes.hpp"
+
+#include <cstddef>
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace proxy::http {
+    enum class ParseResult {
+        Incomplete,
+        Complete,
+        Error400,
+        Error502
+    };
+
+    class HttpRequestParser {
+    public:
+        static constexpr size_t kMaxHeaderBytes = 16 * 1024;
+
+        ParseResult feed(const char* data, size_t len);
+
+        bool isComplete() const noexcept { return complete_; }
+        const HttpRequest& request() const noexcept { return request_; }
+
+        std::string serializeForUpstream() const;
+
+    private:
+        bool parseRequestLine(std::string_view line);
+
+        bool parseTargetUri(std::string_view target);
+
+        bool parseHostPort(std::string_view authority);
+
+        void finalizeCanonicalUrl();
+
+        std::string buffer_;
+        bool complete_ = false;
+        HttpRequest request_;
+    };
+
+    class HttpResponseParser {
+    public:
+        static constexpr size_t kMaxHeaderBytes = 32 * 1024;
+
+        ParseResult feed(const char* data, size_t len);
+
+        bool isComplete() const noexcept { return complete_; }
+        const HttpResponseHead& head() const noexcept { return head_; }
+
+        const std::vector<uint8_t>& bodyRemainder() const noexcept { return body_remainder_; }
+        void clearBodyRemainder() { body_remainder_.clear(); }
+
+        std::string serializeHeadersForClient() const;
+
+    private:
+        bool parseStatusLine(std::string_view line);
+
+        std::string buffer_;
+        bool complete_ = false;
+        HttpResponseHead head_;
+        std::vector<uint8_t> body_remainder_;
+    };
+}
+
+// ==================== ./http/HttpTypes.hpp ====================
+
+#pragma once
+
+#include <cstdint>
+#include <optional>
+#include <string>
+#include <vector>
+
+namespace proxy::http {
+
+    enum class HttpMethod {
+        GET
+    };
+
+    struct HttpHeader {
+        std::string name;
+        std::string value;
+    };
+
+    struct HttpRequest {
+        HttpMethod method = HttpMethod::GET;
+        std::string method_str;
+        std::string scheme = "http";
+        std::string host;
+        uint16_t port = 80;
+        std::string path = "/";
+        std::string host_header;
+        std::string canonical_url;
+        std::vector<HttpHeader> headers;
+    };
+
+    struct HttpResponseHead {
+        int status_code = 0;
+        std::string status_text;
+        std::string http_version;
+        std::vector<HttpHeader> headers;
+        std::optional<size_t> content_length;
+        std::string content_type;
+    };
+
+}
+// ==================== ./main.cpp ====================
+
+#include "core/Config.hpp"
+#include "core/Logger.hpp"
+#include "core/ProxyServer.hpp"
+#include "core/SignalHandler.hpp"
+
+#include <exception>
+#include <string>
+
+int main(int argc, char* argv[]) {
+    using proxy::core::Config;
+    using proxy::core::Logger;
+    using proxy::core::ProxyServer;
+    using proxy::core::SignalHandler;
+
+    try {
+        SignalHandler::blockTerminationSignals();
+
+        const auto cfg_opt = Config::parseArgs(argc, argv);
+        if (!cfg_opt.has_value()) {
+            return 0;
+        }
+
+        ProxyServer server(*cfg_opt);
+        server.run();
+        return 0;
+    } catch (const std::exception& ex) {
+        Logger::instance().error(std::string("Fatal error: ") + ex.what());
+        return 1;
+    }
+}
+// ==================== ./net/ClientSession.cpp ====================
+
+#include "net/ClientSession.hpp"
+
+#include "core/Logger.hpp"
+#include "http/HttpBuilder.hpp"
+
+#include <algorithm>
+#include <cerrno>
+#include <cstring>
+#include <sys/socket.h>
+
+namespace proxy::net {
+    ClientSession::ClientSession(EventLoop &client_loop,
+                                 EventLoop &upstream_loop,
+                                 DnsResolver &dns_resolver,
+                                 cache::CacheManager &cache_manager,
+                                 Socket client_sock,
+                                 std::string client_addr,
+                                 std::function<void()> on_closed,
+                                 UpstreamCreatedCallback on_upstream_created)
+        : loop_(client_loop),
+          upstream_loop_(upstream_loop),
+          dns_resolver_(dns_resolver),
+          cache_manager_(cache_manager),
+          client_sock_(std::move(client_sock)),
+          client_addr_(std::move(client_addr)),
+          on_closed_(std::move(on_closed)),
+          on_upstream_created_(std::move(on_upstream_created)) {
+    }
+
+    ClientSession::~ClientSession() {
+        if (client_sock_.valid()) {
+            client_sock_.close();
+        }
+    }
+
+    void ClientSession::start() {
+        if (!client_sock_.valid() || state_ == State::Closed) {
+            return;
+        }
+
+        core::Logger::instance().debug("Client session started from " + client_addr_, client_sock_.fd());
+
+        std::weak_ptr<ClientSession> weak_self = shared_from_this();
+        loop_.addFd(client_sock_.fd(), POLLIN, [weak_self](short revents) {
+            if (auto self = weak_self.lock()) {
+                self->handleClientEvent(revents);
+            }
+        });
+    }
+
+    void ClientSession::forceClose() {
+        closeSession();
+    }
+
+    void ClientSession::detachFromCache() {
+        if (cache_entry_) {
+            if (cache_sub_id_ != 0) {
+                cache_entry_->unsubscribe(cache_sub_id_);
+                cache_sub_id_ = 0;
+            }
+            cache_entry_->releaseReader();
+            cache_entry_.reset();
+        }
+    }
+
+    void ClientSession::closeSession() {
+        if (state_ == State::Closed) {
+            return;
+        }
+        state_ = State::Closed;
+
+        // Detach from cache WITHOUT cancelling upstream fetch for other readers
+        detachFromCache();
+
+        if (client_sock_.valid()) {
+            core::Logger::instance().debug("Closing client session",
+                                           client_sock_.fd(),
+                                           request_parser_.request().canonical_url);
+            loop_.removeFd(client_sock_.fd());
+            client_sock_.close();
+        }
+
+        auto cb = std::move(on_closed_);
+        on_closed_ = nullptr;
+        if (cb) {
+            cb();
+        }
+    }
+
+    void ClientSession::sendErrorAndClose(int status_code, const std::string &details) {
+        if (state_ == State::Closed) {
+            return;
+        }
+
+        const int fd = client_sock_.valid() ? client_sock_.fd() : -1;
+        const std::string &url = request_parser_.request().canonical_url;
+
+        if (status_code >= 500) {
+            core::Logger::instance().error("Responding " + std::to_string(status_code) + ": " + details, fd, url);
+        } else {
+            core::Logger::instance().warn("Responding " + std::to_string(status_code) + ": " + details, fd, url);
+        }
+
+        detachFromCache();
+
+        state_ = State::SendingError;
+        out_queue_.clear();
+        front_out_offset_ = 0;
+        queued_out_bytes_ = 0;
+
+        std::string raw_resp = http::HttpBuilder::buildErrorResponse(status_code, details);
+        std::vector<uint8_t> bytes(raw_resp.begin(), raw_resp.end());
+        enqueueClientOutput(std::move(bytes));
+        updateClientPollEvents();
+    }
+
+    void ClientSession::enqueueClientOutput(std::vector<uint8_t> &&data) {
+        if (data.empty() || state_ == State::Closed) {
+            return;
+        }
+        queued_out_bytes_ += data.size();
+        out_queue_.push_back(std::move(data));
+
+        updateClientPollEvents();
+    }
+
+    void ClientSession::updateClientPollEvents() {
+        if (!client_sock_.valid() || state_ == State::Closed) {
+            return;
+        }
+
+        short events = 0;
+        if (state_ == State::ReadingRequestHeaders) {
+            events |= POLLIN;
+        }
+        if (!out_queue_.empty()) {
+            events |= POLLOUT;
+        }
+        loop_.updateFd(client_sock_.fd(), events);
+    }
+
+    void ClientSession::handleClientEvent(short revents) {
+        if (state_ == State::Closed) {
+            return;
+        }
+
+        if (revents & POLLOUT) {
+            handleClientWrite();
+            if (state_ == State::Closed) {
+                return;
+            }
+        }
+
+        if (revents & (POLLIN | POLLHUP | POLLERR)) {
+            if (state_ == State::ReadingRequestHeaders) {
+                handleClientRead();
+            } else if (revents & (POLLHUP | POLLERR)) {
+                closeSession();
+            }
+        }
+    }
+
+    void ClientSession::handleClientRead() {
+        uint8_t buf[16384];
+
+        while (state_ == State::ReadingRequestHeaders) {
+            const ssize_t n = ::recv(client_sock_.fd(), buf, sizeof(buf), 0);
+            if (n > 0) {
+                const http::ParseResult res = request_parser_.feed(
+                    reinterpret_cast<const char *>(buf), static_cast<size_t>(n));
+
+                if (res == http::ParseResult::Incomplete) {
+                    continue;
+                }
+                if (res == http::ParseResult::Complete) {
+                    startCachedGet();
+                    return;
+                }
+
+                sendErrorAndClose(400, "Bad Request");
+                return;
+            } else if (n == 0) {
+                closeSession();
+                return;
+            } else {
+                if (errno == EINTR) {
+                    continue;
+                }
+                if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                    break;
+                }
+                closeSession();
+                return;
+            }
+        }
+    }
+
+    void ClientSession::startCachedGet() {
+        state_ = State::StreamingResponse;
+        updateClientPollEvents();
+
+        try {
+            const auto &req = request_parser_.request();
+            auto lookup = cache_manager_.acquireOrCreate(req.canonical_url);
+            cache_entry_ = std::move(lookup.entry);
+
+            std::weak_ptr<ClientSession> weak_self = shared_from_this();
+            cache_sub_id_ = cache_entry_->subscribe(&loop_, [weak_self]() {
+                if (auto self = weak_self.lock()) {
+                    self->onCacheUpdated();
+                }
+            });
+
+            if (lookup.is_leader) {
+                std::string serialized_req = request_parser_.serializeForUpstream();
+                auto entry_ptr = cache_entry_;
+                http::HttpRequest req_copy = req;
+                auto on_created = on_upstream_created_;
+                EventLoop *up_loop_ptr = &upstream_loop_;
+                DnsResolver *dns_ptr = &dns_resolver_;
+
+                upstream_loop_.post([up_loop_ptr,
+                        dns_ptr,
+                        entry_ptr,
+                        req_copy = std::move(req_copy),
+                        serialized_req = std::move(serialized_req),
+                        on_created = std::move(on_created)]() mutable {
+                        UpstreamSession::Callbacks cbs;
+                        cbs.on_headers = [entry_ptr](const http::HttpResponseHead &head, const std::string &hdrs) {
+                            entry_ptr->onUpstreamHeaders(head, hdrs);
+                        };
+                        cbs.on_body_chunk = [entry_ptr](std::vector<uint8_t> &&chunk) {
+                            entry_ptr->appendBodyChunk(std::move(chunk));
+                        };
+                        cbs.on_complete = [entry_ptr]() {
+                            entry_ptr->markComplete();
+                        };
+                        cbs.on_error = [entry_ptr](int code, const std::string &reason) {
+                            entry_ptr->markError(code, reason);
+                        };
+
+                        auto upstream = std::make_shared<UpstreamSession>(
+                            *up_loop_ptr,
+                            *dns_ptr,
+                            std::move(req_copy),
+                            std::move(serialized_req),
+                            std::move(cbs));
+
+                        if (on_created) {
+                            on_created(upstream);
+                        }
+
+                        std::weak_ptr<UpstreamSession> weak_up = upstream;
+                        entry_ptr->setUpstreamPauseCallback([weak_up, up_loop_ptr](bool paused) {
+                            up_loop_ptr->post([weak_up, paused]() {
+                                if (auto up = weak_up.lock()) {
+                                    up->setReadPaused(paused);
+                                }
+                            });
+                        });
+                        entry_ptr->setUpstreamCancelCallback([weak_up, up_loop_ptr]() {
+                            up_loop_ptr->post([weak_up]() {
+                                if (auto up = weak_up.lock()) {
+                                    up->cancel();
+                                }
+                            });
+                        });
+
+                        upstream->start();
+                    });
+            }
+
+            onCacheUpdated();
+        } catch (const std::exception &ex) {
+            sendErrorAndClose(500, std::string("Internal server error: ") + ex.what());
+        }
+    }
+
+    void ClientSession::onCacheUpdated() {
+        if (!cache_entry_ || state_ == State::Closed || state_ == State::SendingError) {
+            return;
+        }
+
+        if (!response_headers_sent_) {
+            auto hdrs_opt = cache_entry_->getHeadersIfReady();
+            if (hdrs_opt.has_value()) {
+                response_headers_sent_ = true;
+                std::vector<uint8_t> hdr_bytes(hdrs_opt->begin(), hdrs_opt->end());
+                enqueueClientOutput(std::move(hdr_bytes));
+            }
+        }
+
+        while (queued_out_bytes_ < kHighWatermarkBytes && !cache_eof_reached_) {
+            const size_t budget = kHighWatermarkBytes - queued_out_bytes_;
+            auto read_res = cache_entry_->readFrom(cache_read_offset_, budget);
+
+            if (read_res.has_error) {
+                if (!response_headers_sent_) {
+                    sendErrorAndClose(read_res.error_code, read_res.error_reason);
+                } else {
+                    closeSession();
+                }
+                return;
+            }
+
+            if (!read_res.bytes.empty()) {
+                cache_read_offset_ += read_res.bytes.size();
+                enqueueClientOutput(std::move(read_res.bytes));
+            }
+
+            if (read_res.eof) {
+                cache_eof_reached_ = true;
+                break;
+            }
+
+            if (read_res.bytes.empty()) {
+                break;
+            }
+        }
+
+        const bool paused = (queued_out_bytes_ >= kHighWatermarkBytes);
+        cache_entry_->updateSubscriberOffset(cache_sub_id_, cache_read_offset_, paused);
+
+        if (cache_eof_reached_) {
+            detachFromCache();
+            if (out_queue_.empty()) {
+                closeSession();
+            } else {
+                updateClientPollEvents();
+            }
+        }
+    }
+
+    void ClientSession::handleClientWrite() {
+        while (!out_queue_.empty()) {
+            const auto &front = out_queue_.front();
+            const uint8_t *ptr = front.data() + front_out_offset_;
+            const size_t rem = front.size() - front_out_offset_;
+
+            ssize_t n = ::send(client_sock_.fd(), ptr, rem, MSG_NOSIGNAL);
+            if (n < 0) {
+                if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                    break;
+                }
+                if (errno == EINTR) {
+                    continue;
+                }
+                core::Logger::instance().debug(
+                    std::string("Client disconnected during write: ") + std::strerror(errno),
+                    client_sock_.fd(),
+                    request_parser_.request().canonical_url);
+                closeSession();
+                return;
+            }
+
+            if (n > 0) {
+                const size_t sent = static_cast<size_t>(n);
+                front_out_offset_ += sent;
+                queued_out_bytes_ -= sent;
+                if (front_out_offset_ >= front.size()) {
+                    out_queue_.pop_front();
+                    front_out_offset_ = 0;
+                }
+            }
+        }
+
+        if (queued_out_bytes_ <= kLowWatermarkBytes) {
+            if (cache_entry_ && !cache_eof_reached_) {
+                onCacheUpdated();
+                if (state_ == State::Closed) {
+                    return;
+                }
+            }
+        }
+
+        const bool stream_done = cache_eof_reached_;
+        if (out_queue_.empty() && (state_ == State::SendingError || stream_done)) {
+            closeSession();
+            return;
+        }
+
+        updateClientPollEvents();
+    }
+}
+
+// ==================== ./net/ClientSession.hpp ====================
+
+#pragma once
+
+#include "cache/CacheEntry.hpp"
+#include "cache/CacheManager.hpp"
+#include "http/HttpParser.hpp"
+#include "net/DnsResolver.hpp"
+#include "net/EventLoop.hpp"
+#include "net/Socket.hpp"
+#include "net/UpstreamSession.hpp"
+
+#include <cstddef>
+#include <cstdint>
+#include <deque>
+#include <functional>
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace proxy::net {
+    class ClientSession : public std::enable_shared_from_this<ClientSession> {
+    public:
+        static constexpr size_t kHighWatermarkBytes = 256 * 1024;
+        static constexpr size_t kLowWatermarkBytes = 64 * 1024;
+
+        using UpstreamCreatedCallback = std::function<void(const std::shared_ptr<UpstreamSession> &)>;
+
+        ClientSession(EventLoop &client_loop,
+                      EventLoop &upstream_loop,
+                      DnsResolver &dns_resolver,
+                      cache::CacheManager &cache_manager,
+                      Socket client_sock,
+                      std::string client_addr,
+                      std::function<void()> on_closed,
+                      UpstreamCreatedCallback on_upstream_created = nullptr);
+
+        ~ClientSession();
+
+        ClientSession(const ClientSession &) = delete;
+
+        ClientSession &operator=(const ClientSession &) = delete;
+
+        void start();
+
+        void forceClose();
+
+    private:
+        enum class State {
+            ReadingRequestHeaders,
+            StreamingResponse,
+            SendingError,
+            Closed
+        };
+
+        void handleClientEvent(short revents);
+
+        void handleClientRead();
+
+        void handleClientWrite();
+
+        void startCachedGet();
+
+        void onCacheUpdated();
+
+        void detachFromCache();
+
+        void enqueueClientOutput(std::vector<uint8_t> &&data);
+
+        void sendErrorAndClose(int status_code, const std::string &details);
+
+        void updateClientPollEvents();
+
+        void closeSession();
+
+        EventLoop &loop_;
+        EventLoop &upstream_loop_;
+        DnsResolver &dns_resolver_;
+        cache::CacheManager &cache_manager_;
+
+        Socket client_sock_;
+        std::string client_addr_;
+        std::function<void()> on_closed_;
+        UpstreamCreatedCallback on_upstream_created_;
+
+        State state_ = State::ReadingRequestHeaders;
+        http::HttpRequestParser request_parser_;
+
+        // Cached GET mode state
+        std::shared_ptr<cache::CacheEntry> cache_entry_;
+        uint64_t cache_sub_id_ = 0;
+        size_t cache_read_offset_ = 0;
+        bool cache_eof_reached_ = false;
+
+        bool response_headers_sent_ = false;
+
+        std::deque<std::vector<uint8_t> > out_queue_;
+        size_t front_out_offset_ = 0;
+        size_t queued_out_bytes_ = 0;
+    };
+}
+
+// ==================== ./net/DnsResolver.cpp ====================
+
+#include "net/DnsResolver.hpp"
+
+#include <algorithm>
+#include <cstring>
+#include <netdb.h>
+
+namespace proxy::net {
+    DnsResolver::DnsResolver(size_t worker_count) {
+        const size_t count = std::max<size_t>(1, worker_count);
+        workers_.reserve(count);
+        for (size_t i = 0; i < count; ++i) {
+            workers_.emplace_back([this]() { workerLoop(); });
+        }
+    }
+
+    DnsResolver::~DnsResolver() {
+        stop();
+    }
+
+    void DnsResolver::stop() {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (stopping_) {
+                return;
+            }
+            stopping_ = true;
+        }
+        cv_.notify_all();
+        for (auto &t: workers_) {
+            if (t.joinable()) {
+                t.join();
+            }
+        }
+        workers_.clear();
+    }
+
+    void DnsResolver::resolveAsync(std::string host,
+                                   uint16_t port,
+                                   EventLoop &target_loop,
+                                   ResolveCallback callback) {
+        bool is_stopping = false;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (stopping_) {
+                is_stopping = true;
+            } else {
+                queue_.push(Task{std::move(host), port, &target_loop, std::move(callback)});
+            }
+        }
+
+        if (is_stopping) {
+            if (callback) {
+                DnsResult aborted;
+                aborted.success = false;
+                aborted.error_message = "DNS resolver is shutting down";
+                target_loop.post([cb = std::move(callback), res = std::move(aborted)]() mutable {
+                    cb(std::move(res));
+                });
+            }
+            return;
+        }
+
+        cv_.notify_one();
+    }
+
+    void DnsResolver::workerLoop() {
+        while (true) {
+            Task task;
+            {
+                std::unique_lock<std::mutex> lock(mutex_);
+                cv_.wait(lock, [this]() { return stopping_ || !queue_.empty(); });
+                if (stopping_ && queue_.empty()) {
+                    return;
+                }
+                task = std::move(queue_.front());
+                queue_.pop();
+            }
+
+            DnsResult res = resolve(task.host, task.port);
+            if (task.target_loop && task.callback) {
+                task.target_loop->post([cb = std::move(task.callback), r = std::move(res)]() mutable {
+                    cb(std::move(r));
+                });
+            }
+        }
+    }
+
+    void DnsResolver::sortIpv4First(std::vector<ResolvedEndpoint> &endpoints) {
+        std::stable_sort(endpoints.begin(), endpoints.end(),
+                         [](const ResolvedEndpoint &a, const ResolvedEndpoint &b) {
+                             return (a.family == AF_INET) && (b.family != AF_INET);
+                         });
+    }
+
+    DnsResult DnsResolver::resolve(const std::string &host, uint16_t port) {
+        DnsResult result;
+
+        addrinfo addr_info{};
+        addr_info.ai_family = AF_UNSPEC;
+        addr_info.ai_socktype = SOCK_STREAM;
+        addr_info.ai_protocol = IPPROTO_TCP;
+
+        const std::string port_str = std::to_string(port);
+        addrinfo *raw_list = nullptr;
+
+        int rc = ::getaddrinfo(host.c_str(), port_str.c_str(), &addr_info, &raw_list);
+        if (rc != 0) {
+            result.success = false;
+            result.error_message = "DNS resolution failed for '" + host + "': " + ::gai_strerror(rc);
+            return result;
+        }
+
+        for (addrinfo *rp = raw_list; rp != nullptr; rp = rp->ai_next) {
+            if (rp->ai_addr == nullptr || rp->ai_addrlen > sizeof(sockaddr_storage)) {
+                continue;
+            }
+            ResolvedEndpoint ep;
+            ep.family = rp->ai_family;
+            ep.socktype = rp->ai_socktype;
+            ep.protocol = rp->ai_protocol;
+            ep.addrlen = rp->ai_addrlen;
+            std::memcpy(&ep.addr, rp->ai_addr, rp->ai_addrlen);
+            result.endpoints.push_back(ep);
+        }
+
+        ::freeaddrinfo(raw_list);
+
+        sortIpv4First(result.endpoints);
+
+        if (result.endpoints.empty()) {
+            result.success = false;
+            result.error_message = "No usable addresses resolved for '" + host + "'";
+        } else {
+            result.success = true;
+        }
+
+        return result;
+    }
+}
+
+// ==================== ./net/DnsResolver.hpp ====================
+
+#pragma once
+
+#include "net/EventLoop.hpp"
+
+#include <condition_variable>
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <mutex>
+#include <queue>
+#include <string>
+#include <sys/socket.h>
+#include <thread>
+#include <vector>
+
+namespace proxy::net {
+    struct ResolvedEndpoint {
+        int family = AF_UNSPEC;
+        int socktype = SOCK_STREAM;
+        int protocol = 0;
+        sockaddr_storage addr{};
+        socklen_t addrlen = 0;
+    };
+
+    struct DnsResult {
+        bool success = false;
+        std::string error_message;
+        std::vector<ResolvedEndpoint> endpoints;
+    };
+
+    class DnsResolver {
+    public:
+        using ResolveCallback = std::function<void(DnsResult)>;
+
+        explicit DnsResolver(size_t worker_count = 4);
+
+        ~DnsResolver();
+
+        DnsResolver(const DnsResolver &) = delete;
+
+        DnsResolver &operator=(const DnsResolver &) = delete;
+
+        void stop();
+
+        void resolveAsync(std::string host,
+                          uint16_t port,
+                          EventLoop &target_loop,
+                          ResolveCallback callback);
+
+        static DnsResult resolve(const std::string &host, uint16_t port);
+
+    private:
+        struct Task {
+            std::string host;
+            uint16_t port = 80;
+            EventLoop *target_loop = nullptr;
+            ResolveCallback callback;
+        };
+
+        void workerLoop();
+
+        static void sortIpv4First(std::vector<ResolvedEndpoint> &endpoints);
+
+        std::mutex mutex_;
+        std::condition_variable cv_;
+        std::queue<Task> queue_;
+        bool stopping_ = false;
+        std::vector<std::thread> workers_;
+    };
+}
+
+// ==================== ./net/EventLoop.cpp ====================
+
+#include "EventLoop.hpp"
+
+#include <algorithm>
+#include <cerrno>
+#include <sys/eventfd.h>
+#include <system_error>
+#include <unistd.h>
+
+namespace proxy::net {
+
+EventLoop::EventLoop() {
+    wakeup_fd_ = ::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC); // EFD_NONBLOCK - неблокирующий, EFD_CLOEXEC = close-on-exec
+    if (wakeup_fd_ < 0) {
+        throw std::system_error(errno, std::generic_category(), "eventfd");
+    }
+
+    handlers_.emplace(wakeup_fd_, FdHandler{
+        POLLIN,
+        [this](short) { handleWakeup(); },
+        false
+    });
+}
+
+EventLoop::~EventLoop() {
+    if (wakeup_fd_ >= 0) {
+        ::close(wakeup_fd_);
+        wakeup_fd_ = -1;
+    }
+}
+
+void EventLoop::addFd(int fd, short events, EventCallback cb) {
+    auto fd_handler = handlers_.find(fd);
+    if (fd_handler != handlers_.end()) {
+        fd_handler->second.events = events;
+        fd_handler->second.callback = std::move(cb);
+        fd_handler->second.removed = false;
+        return;
+    }
+    handlers_.emplace(fd, FdHandler{events, std::move(cb), false});
+}
+
+void EventLoop::updateFd(int fd, short events) {
+    auto it = handlers_.find(fd);
+    if (it != handlers_.end() && !it->second.removed) {
+        it->second.events = events;
+    }
+}
+
+void EventLoop::removeFd(int fd) {
+    auto it = handlers_.find(fd);
+    if (it != handlers_.end()) {
+        it->second.removed = true;
+        it->second.callback = nullptr;
+        has_removed_fds_ = true;
+    }
+}
+
+void EventLoop::post(Task task) {
+    {
+        std::lock_guard<std::mutex> lock(task_mutex_);
+        pending_tasks_.push_back(std::move(task));
+    }
+    wakeup();
+}
+
+void EventLoop::wakeup() {
+    uint64_t one = 1;
+    ssize_t n = ::write(wakeup_fd_, &one, sizeof(one));
+    if (n < 0 && errno != EAGAIN && errno != EINTR) { //EAGAIN - близок к UINT64_MAX, EINTR- вызов прерван сигналом
+        // Ignore only if wakeup_fd is already saturated; otherwise report error.
+        throw std::system_error(errno, std::generic_category(), "write(eventfd)");
+    }
+}
+
+void EventLoop::handleWakeup() {
+    uint64_t val = 0;
+    while (true) {
+        ssize_t n = ::read(wakeup_fd_, &val, sizeof(val));
+        if (n < 0) {
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                break; // счётчик пуст - все прочитали
+            }
+            if (errno == EINTR) {
+                continue; // прервано сигналом - повторяем
+            }
+            throw std::system_error(errno, std::generic_category(), "read(eventfd)");
+        }
+        if (n == 0) {
+            break;
+        }
+    }
+}
+
+void EventLoop::runAfter(std::chrono::milliseconds delay, Task cb) {
+    timers_.push(TimerItem{
+        Clock::now() + delay,
+        next_timer_id_++,
+        std::move(cb)
+    });
+}
+
+int EventLoop::computePollTimeoutMs() const {
+    if (!running_.load(std::memory_order_acquire)) {
+        return 0;
+    }
+    {
+        std::lock_guard<std::mutex> lock(task_mutex_);
+        if (!pending_tasks_.empty()) {
+            return 0;
+        }
+    }
+    if (timers_.empty()) {
+        return -1; // -1 - спать неопределенное время
+    }
+
+    const auto now = Clock::now();
+    const auto next_deadline = timers_.top().deadline;
+    if (next_deadline <= now) {
+        return 0;
+    }
+
+    const auto diff = std::chrono::duration_cast<std::chrono::milliseconds>(next_deadline - now).count();
+    return static_cast<int>(std::min<int64_t>(diff + 1, 60000));
+}
+
+void EventLoop::completeTasks() {
+    std::vector<Task> tasks;
+    {
+        std::lock_guard<std::mutex> lock(task_mutex_);
+        tasks.swap(pending_tasks_);
+    }
+    for (auto& task : tasks) {
+        if (task) {
+            task();
+        }
+    }
+}
+
+void EventLoop::processTimers() {
+    const auto now = Clock::now();
+    while (!timers_.empty() && timers_.top().deadline <= now) {
+        Task cb = std::move(const_cast<TimerItem&>(timers_.top()).callback);
+        timers_.pop();
+        if (cb) {
+            cb();
+        }
+    }
+}
+
+void EventLoop::cleanupRemovedFds() {
+    if (!has_removed_fds_) {
+        return;
+    }
+    for (auto it = handlers_.begin(); it != handlers_.end();) {
+        if (it->second.removed) {
+            it = handlers_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    has_removed_fds_ = false;
+}
+
+void EventLoop::run() {
+    running_.store(true, std::memory_order_release);
+    std::vector<pollfd> poll_fds;
+
+    while (running_.load(std::memory_order_acquire)) {
+        cleanupRemovedFds();
+
+        poll_fds.clear();
+        poll_fds.reserve(handlers_.size());
+        for (const auto& [fd, handler] : handlers_) {
+            if (!handler.removed) {
+                poll_fds.push_back(pollfd{fd, handler.events, 0});
+            }
+        }
+
+        const int timeout_ms = computePollTimeoutMs();
+        const int ready = ::poll(poll_fds.data(), static_cast<nfds_t>(poll_fds.size()), timeout_ms);
+        if (ready < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            throw std::system_error(errno, std::generic_category(), "poll");
+        }
+
+        if (ready > 0) {
+            for (const auto& pfd : poll_fds) {
+                if (pfd.revents == 0) {
+                    continue;
+                }
+                auto it = handlers_.find(pfd.fd);
+                if (it != handlers_.end() && !it->second.removed && it->second.callback) {
+                    it->second.callback(pfd.revents);
+                }
+            }
+        }
+
+        completeTasks();
+        processTimers();
+    }
+
+    // Drain any final tasks queued right before stop()
+    completeTasks();
+    cleanupRemovedFds();
+}
+
+void EventLoop::stop() {
+    bool expected = true;
+    if (running_.compare_exchange_strong(expected, false, std::memory_order_acq_rel)) {
+        wakeup();
+    }
+}
+
+}
+// ==================== ./net/EventLoop.hpp ====================
+
+#pragma once
+
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <functional>
+#include <mutex>
+#include <poll.h>
+#include <queue>
+#include <unordered_map>
+#include <vector>
+
+namespace proxy::net {
+
+    class EventLoop {
+    public:
+        using EventCallback = std::function<void(short revents)>; // returned events
+        using Task = std::function<void()>;
+        using Clock = std::chrono::steady_clock;
+
+        EventLoop();
+        ~EventLoop();
+
+        EventLoop(const EventLoop&) = delete;
+        EventLoop& operator=(const EventLoop&) = delete;
+
+        // Must be called from the loop's owner thread.
+        void addFd(int fd, short events, EventCallback cb);
+        void updateFd(int fd, short events);
+        void removeFd(int fd);
+
+        // Thread-safe: schedules a callback to execute on the loop thread and wakes up poll().
+        void post(Task task);
+        void wakeup();
+
+        // Schedules a one-shot timer on the loop thread.
+        void runAfter(std::chrono::milliseconds delay, Task cb);
+
+        void run();
+        void stop();
+
+    private:
+        struct FdHandler {
+            short events = 0;
+            EventCallback callback;
+            bool removed = false;
+        };
+
+        struct TimerItem {
+            Clock::time_point deadline;
+            uint64_t id;
+            Task callback;
+
+            bool operator>(const TimerItem& other) const noexcept {
+                return deadline > other.deadline;
+            }
+        };
+
+        void handleWakeup();
+        void completeTasks();
+        void processTimers();
+        int computePollTimeoutMs() const;
+        void cleanupRemovedFds();
+
+        int wakeup_fd_ = -1;
+        std::atomic<bool> running_{false};
+
+        std::unordered_map<int, FdHandler> handlers_;
+        bool has_removed_fds_ = false;
+
+        mutable std::mutex task_mutex_;
+        std::vector<Task> pending_tasks_;
+
+        uint64_t next_timer_id_ = 1;
+        std::priority_queue<TimerItem, std::vector<TimerItem>, std::greater<TimerItem>> timers_;
+    };
+
+}
+// ==================== ./net/Socket.cpp ====================
+
+#include "Socket.hpp"
+
+#include <arpa/inet.h>
+#include <cerrno>
+#include <cstring>
+#include <fcntl.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <system_error>
+#include <unistd.h>
+#include <utility>
+
+namespace proxy::net {
+
+Socket::Socket(int fd) noexcept : fd_(fd) {}
+
+Socket::~Socket() {
+    close();
+}
+
+Socket::Socket(Socket&& other) noexcept : fd_(std::exchange(other.fd_, -1)) {}
+
+Socket& Socket::operator=(Socket&& other) noexcept {
+    if (this != &other) {
+        close();
+        fd_ = std::exchange(other.fd_, -1);
+    }
+    return *this;
+}
+
+void Socket::close() noexcept {
+    if (fd_ >= 0) {
+        ::close(fd_);
+        fd_ = -1;
+    }
+}
+
+void Socket::setNonBlocking() {
+    int flags = ::fcntl(fd_, F_GETFL, 0); //file control. Изменить свойства файла
+    if (flags < 0) {
+        throw std::system_error(errno, std::generic_category(), "fcntl(F_GETFL)");
+    }
+    if (::fcntl(fd_, F_SETFL, flags | O_NONBLOCK) < 0) {
+        throw std::system_error(errno, std::generic_category(), "fcntl(F_SETFL, O_NONBLOCK)");
+    }
+}
+
+Socket Socket::createNonBlockingTcp(int domain) {
+    int fd = ::socket(domain, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    if (fd < 0) {
+        throw std::system_error(errno, std::generic_category(), "socket");
+    }
+    return Socket(fd);
+}
+
+Socket Socket::createTcpListener(uint16_t port, int backlog) {
+    Socket sock = createNonBlockingTcp(AF_INET);
+
+    int opt = 1;
+    if (::setsockopt(sock.fd(), SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt)) < 0) {
+        throw std::system_error(errno, std::generic_category(), "setsockopt(SO_REUSEADDR)");
+    }
+
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    addr.sin_port = htons(port);
+
+    if (::bind(sock.fd(), reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) < 0) {
+        throw std::system_error(errno, std::generic_category(), "bind");
+    }
+
+    if (::listen(sock.fd(), backlog) < 0) {
+        throw std::system_error(errno, std::generic_category(), "listen");
+    }
+
+    return sock;
+}
+
+std::optional<Socket> Socket::acceptClient(std::string* client_addr) const {
+    sockaddr_storage ss{};
+    socklen_t len = sizeof(ss);
+
+    int client_fd = ::accept4(fd_, reinterpret_cast<sockaddr*>(&ss), &len, SOCK_NONBLOCK | SOCK_CLOEXEC);
+    if (client_fd < 0) {
+        if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
+            return std::nullopt;
+        }
+        throw std::system_error(errno, std::generic_category(), "accept4");
+    }
+
+    if (client_addr != nullptr) {
+        char ip_buf[INET6_ADDRSTRLEN] = {};
+        uint16_t remote_port = 0;
+        if (ss.ss_family == AF_INET) {
+            const auto* sin = reinterpret_cast<const sockaddr_in*>(&ss);
+            ::inet_ntop(AF_INET, &sin->sin_addr, ip_buf, sizeof(ip_buf));
+            remote_port = ntohs(sin->sin_port);
+        } else if (ss.ss_family == AF_INET6) {
+            const auto* sin6 = reinterpret_cast<const sockaddr_in6*>(&ss);
+            ::inet_ntop(AF_INET6, &sin6->sin6_addr, ip_buf, sizeof(ip_buf));
+            remote_port = ntohs(sin6->sin6_port);
+        }
+        *client_addr = std::string(ip_buf) + ":" + std::to_string(remote_port);
+    }
+
+    return Socket(client_fd);
+}
+
+int Socket::getPendingError() const {
+    int err = 0;
+    socklen_t len = sizeof(err);
+    if (::getsockopt(fd_, SOL_SOCKET, SO_ERROR, &err, &len) < 0) {
+        return errno;
+    }
+    return err;
+}
+
+}
+// ==================== ./net/Socket.hpp ====================
+
+#pragma once
+
+#include <cstdint>
+#include <optional>
+#include <string>
+
+namespace proxy::net {
+
+    class Socket {
+    public:
+        Socket() noexcept = default;
+        explicit Socket(int fd) noexcept;
+        ~Socket();
+
+        Socket(const Socket&) = delete;
+        Socket& operator=(const Socket&) = delete;
+
+        Socket(Socket&& other) noexcept;
+        Socket& operator=(Socket&& other) noexcept;
+
+        static Socket createTcpListener(uint16_t port, int backlog);
+        static Socket createNonBlockingTcp(int domain);
+
+        std::optional<Socket> acceptClient(std::string* client_addr = nullptr) const;
+        void setNonBlocking();
+        int getPendingError() const;
+
+        int fd() const noexcept { return fd_; }
+        bool valid() const noexcept { return fd_ >= 0; }
+        void close() noexcept;
+
+    private:
+        int fd_ = -1;
+    };
+
+}
+// ==================== ./net/UpstreamSession.cpp ====================
+
+#include "net/UpstreamSession.hpp"
+
+#include "core/Logger.hpp"
+
+#include <algorithm>
+#include <cerrno>
+#include <cstring>
+#include <poll.h>
+#include <sys/socket.h>
+#include <utility>
+
+namespace proxy::net {
+
+UpstreamSession::UpstreamSession(EventLoop& loop,
+                                 DnsResolver& dns_resolver,
+                                 http::HttpRequest request,
+                                 std::string serialized_request,
+                                 Callbacks callbacks)
+    : loop_(loop),
+      dns_resolver_(dns_resolver),
+      request_(std::move(request)),
+      callbacks_(std::move(callbacks)),
+      write_buffer_(std::move(serialized_request)),
+      last_activity_(EventLoop::Clock::now()) {}
+
+UpstreamSession::~UpstreamSession() {
+    cleanupSocket();
+}
+
+void UpstreamSession::start() {
+    if (state_ != State::Init) {
+        return;
+    }
+
+    self_keepalive_ = shared_from_this();
+    state_ = State::ResolvingDns;
+    touchActivity();
+    scheduleWatchdog();
+
+    std::weak_ptr<UpstreamSession> weak_self = shared_from_this();
+    dns_resolver_.resolveAsync(request_.host, request_.port, loop_, [weak_self](DnsResult dns) {
+        if (auto self = weak_self.lock()) {
+            self->onDnsResolved(std::move(dns));
+        }
+    });
+}
+
+void UpstreamSession::onDnsResolved(DnsResult dns) {
+    if (state_ != State::ResolvingDns) {
+        return;
+    }
+
+    if (!dns.success) {
+        fail(502, dns.error_message);
+        return;
+    }
+
+    endpoints_ = std::move(dns.endpoints);
+    next_endpoint_idx_ = 0;
+    state_ = State::Connecting;
+    touchActivity();
+    tryConnectNextEndpoint();
+}
+
+void UpstreamSession::cancel() {
+    if (state_ == State::Finished) {
+        return;
+    }
+    state_ = State::Finished;
+    cleanupSocket();
+    callbacks_ = Callbacks{};
+    self_keepalive_.reset();
+}
+
+void UpstreamSession::setReadPaused(bool paused) {
+    if (read_paused_ == paused) {
+        return;
+    }
+    read_paused_ = paused;
+    if (state_ == State::ActiveIo && sock_.valid()) {
+        updateSocketEvents();
+    }
+}
+
+void UpstreamSession::tryConnectNextEndpoint() {
+    while (next_endpoint_idx_ < endpoints_.size()) {
+        const ResolvedEndpoint& ep = endpoints_[next_endpoint_idx_++];
+        try {
+            Socket sock = Socket::createNonBlockingTcp(ep.family);
+            const int rc = ::connect(
+                sock.fd(),
+                reinterpret_cast<const sockaddr*>(&ep.addr),
+                ep.addrlen);
+
+            if (rc < 0 && errno != EINPROGRESS && errno != EINTR) {
+                continue;
+            }
+
+            sock_ = std::move(sock);
+            std::weak_ptr<UpstreamSession> weak_self = shared_from_this();
+            loop_.addFd(sock_.fd(), POLLOUT, [weak_self](short revents) {
+                if (auto self = weak_self.lock()) {
+                    self->handleSocketEvent(revents);
+                }
+            });
+
+            if (rc == 0) {
+                onConnected();
+            }
+            return;
+        } catch (const std::exception&) {
+            // Try next resolved address
+        }
+    }
+
+    fail(502, "Failed to connect to upstream " + request_.host_header);
+}
+
+void UpstreamSession::onConnected() {
+    state_ = State::ActiveIo;
+    touchActivity();
+    updateSocketEvents();
+}
+
+void UpstreamSession::handleSocketEvent(short revents) {
+    if (state_ == State::Finished) {
+        return;
+    }
+
+    if (state_ == State::Connecting) {
+        if (revents & (POLLOUT | POLLERR | POLLHUP)) {
+            if (sock_.getPendingError() == 0) {
+                onConnected();
+            } else {
+                cleanupSocket();
+                tryConnectNextEndpoint();
+            }
+        }
+        return;
+    }
+
+    if (state_ == State::ActiveIo) {
+        if ((revents & POLLOUT) && write_offset_ < write_buffer_.size()) {
+            handleWrite();
+        }
+        if (state_ == State::Finished) {
+            return;
+        }
+        if (revents & (POLLIN | POLLHUP | POLLERR)) {
+            handleRead();
+        }
+    }
+}
+
+void UpstreamSession::handleWrite() {
+    while (write_offset_ < write_buffer_.size()) {
+        const ssize_t sent = ::send(
+            sock_.fd(),
+            write_buffer_.data() + write_offset_,
+            write_buffer_.size() - write_offset_,
+            MSG_NOSIGNAL);
+
+        if (sent > 0) {
+            write_offset_ += static_cast<size_t>(sent);
+            touchActivity();
+        } else if (sent < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                break;
+            }
+            fail(502, "Upstream send error: " + std::string(std::strerror(errno)));
+            return;
+        }
+    }
+
+    if (write_offset_ >= write_buffer_.size()) {
+        write_buffer_.clear();
+        write_buffer_.shrink_to_fit();
+        updateSocketEvents();
+    }
+}
+
+void UpstreamSession::handleRead() {
+    char buf[65536];
+
+    while (!read_paused_ && state_ == State::ActiveIo) {
+        const ssize_t n = ::recv(sock_.fd(), buf, sizeof(buf), 0);
+        if (n > 0) {
+            touchActivity();
+
+            if (!response_parser_.isComplete()) {
+                const http::ParseResult res = response_parser_.feed(buf, static_cast<size_t>(n));
+                if (res == http::ParseResult::Incomplete) {
+                    continue;
+                }
+                if (res != http::ParseResult::Complete) {
+                    fail(502, "Invalid HTTP response from upstream");
+                    return;
+                }
+
+                const auto& head = response_parser_.head();
+                std::string serialized_headers = response_parser_.serializeHeadersForClient();
+                if (callbacks_.on_headers) {
+                    callbacks_.on_headers(head, serialized_headers);
+                }
+                if (state_ == State::Finished) {
+                    return;
+                }
+
+                // Responses without body (1xx, 204, 304)
+                if ((head.status_code >= 100 && head.status_code < 200) ||
+                    head.status_code == 204 || head.status_code == 304) {
+                    complete();
+                    return;
+                }
+
+                std::vector<uint8_t> rem = response_parser_.bodyRemainder();
+                response_parser_.clearBodyRemainder();
+                if (!rem.empty()) {
+                    processBodyBytes(rem.data(), rem.size());
+                } else if (head.content_length.has_value() && *head.content_length == 0) {
+                    complete();
+                    return;
+                }
+            } else {
+                processBodyBytes(reinterpret_cast<const uint8_t*>(buf), static_cast<size_t>(n));
+            }
+        } else if (n == 0) {
+            if (!response_parser_.isComplete()) {
+                fail(502, "Upstream closed connection before sending headers");
+                return;
+            }
+            const auto& head = response_parser_.head();
+
+            if (head.content_length.has_value() && body_bytes_received_ < *head.content_length) {
+                fail(502, "Upstream closed connection prematurely");
+                return;
+            }
+            complete();
+            return;
+        } else {
+            if (errno == EINTR) {
+                continue;
+            }
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                break;
+            }
+            fail(502, "Upstream recv error: " + std::string(std::strerror(errno)));
+            return;
+        }
+    }
+}
+
+void UpstreamSession::processBodyBytes(const uint8_t* data, size_t len) {
+    const auto& head = response_parser_.head();
+
+    size_t to_take = len;
+    if (head.content_length.has_value()) {
+        const size_t expected = *head.content_length;
+        const size_t remaining = (expected > body_bytes_received_) ? (expected - body_bytes_received_) : 0;
+        to_take = std::min(len, remaining);
+    }
+
+    if (to_take > 0) {
+        body_bytes_received_ += to_take;
+        if (callbacks_.on_body_chunk) {
+            callbacks_.on_body_chunk(std::vector<uint8_t>(data, data + to_take));
+        }
+        if (state_ == State::Finished) {
+            return;
+        }
+    }
+
+    if (head.content_length.has_value() && body_bytes_received_ >= *head.content_length) {
+        complete();
+    }
+}
+
+void UpstreamSession::updateSocketEvents() {
+    if (!sock_.valid()) {
+        return;
+    }
+    short events = 0;
+    if (!read_paused_) {
+        events |= POLLIN;
+    }
+    if (write_offset_ < write_buffer_.size()) {
+        events |= POLLOUT;
+    }
+    loop_.updateFd(sock_.fd(), events);
+}
+
+void UpstreamSession::touchActivity() noexcept {
+    last_activity_ = EventLoop::Clock::now();
+}
+
+void UpstreamSession::scheduleWatchdog() {
+    std::weak_ptr<UpstreamSession> weak_self = shared_from_this();
+    loop_.runAfter(std::chrono::seconds(1), [weak_self]() {
+        auto self = weak_self.lock();
+        if (!self || self->state_ == State::Finished) {
+            return;
+        }
+
+        if (EventLoop::Clock::now() - self->last_activity_ >= kIdleTimeout) {
+            self->fail(504, "Upstream gateway timeout");
+            return;
+        }
+        self->scheduleWatchdog();
+    });
+}
+
+void UpstreamSession::cleanupSocket() {
+    if (sock_.valid()) {
+        loop_.removeFd(sock_.fd());
+        sock_.close();
+    }
+}
+
+void UpstreamSession::complete() {
+    if (state_ == State::Finished) {
+        return;
+    }
+    state_ = State::Finished;
+    cleanupSocket();
+
+    auto cbs = std::move(callbacks_);
+    callbacks_ = Callbacks{};
+    auto keepalive = std::move(self_keepalive_);
+
+    if (cbs.on_complete) {
+        cbs.on_complete();
+    }
+}
+
+void UpstreamSession::fail(int status_code, const std::string& reason) {
+    if (state_ == State::Finished) {
+        return;
+    }
+    const int fd = sock_.valid() ? sock_.fd() : -1;
+    core::Logger::instance().error(reason, fd, request_.canonical_url);
+
+    state_ = State::Finished;
+    cleanupSocket();
+
+    auto cbs = std::move(callbacks_);
+    callbacks_ = Callbacks{};
+    auto keepalive = std::move(self_keepalive_);
+
+    if (cbs.on_error) {
+        cbs.on_error(status_code, reason);
+    }
+}
+
+}
+// ==================== ./net/UpstreamSession.hpp ====================
+
+#pragma once
+
+#include "http/HttpParser.hpp"
+#include "http/HttpTypes.hpp"
+#include "net/DnsResolver.hpp"
+#include "net/EventLoop.hpp"
+#include "net/Socket.hpp"
+
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace proxy::net {
+
+class UpstreamSession : public std::enable_shared_from_this<UpstreamSession> {
+public:
+    struct Callbacks {
+        std::function<void(const http::HttpResponseHead& head, const std::string& serialized_headers)> on_headers;
+        std::function<void(std::vector<uint8_t>&& chunk)> on_body_chunk;
+        std::function<void()> on_complete;
+        std::function<void(int status_code, const std::string& reason)> on_error;
+    };
+
+    static constexpr auto kIdleTimeout = std::chrono::seconds(10);
+
+    UpstreamSession(EventLoop& loop,
+                    DnsResolver& dns_resolver,
+                    http::HttpRequest request,
+                    std::string serialized_request,
+                    Callbacks callbacks);
+    ~UpstreamSession();
+
+    UpstreamSession(const UpstreamSession&) = delete;
+    UpstreamSession& operator=(const UpstreamSession&) = delete;
+
+    void start();
+    void cancel();
+    void setReadPaused(bool paused);
+
+private:
+    enum class State {
+        Init,
+        ResolvingDns,
+        Connecting,
+        ActiveIo,
+        Finished
+    };
+
+    void onDnsResolved(DnsResult dns);
+    void tryConnectNextEndpoint();
+    void onConnected();
+    void handleSocketEvent(short revents);
+    void handleWrite();
+    void handleRead();
+    void processBodyBytes(const uint8_t* data, size_t len);
+    void updateSocketEvents();
+
+    void touchActivity() noexcept;
+    void scheduleWatchdog();
+    void cleanupSocket();
+
+    void complete();
+    void fail(int status_code, const std::string& reason);
+
+    EventLoop& loop_;
+    DnsResolver& dns_resolver_;
+    http::HttpRequest request_;
+    Callbacks callbacks_;
+
+    State state_ = State::Init;
+    std::vector<ResolvedEndpoint> endpoints_;
+    size_t next_endpoint_idx_ = 0;
+
+    Socket sock_;
+    std::string write_buffer_;
+    size_t write_offset_ = 0;
+    bool read_paused_ = false;
+
+    http::HttpResponseParser response_parser_;
+    size_t body_bytes_received_ = 0;
+
+    EventLoop::Clock::time_point last_activity_;
+    std::shared_ptr<UpstreamSession> self_keepalive_;
+};
+
+}

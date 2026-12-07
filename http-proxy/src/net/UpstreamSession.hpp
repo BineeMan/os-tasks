@@ -9,7 +9,6 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
-#include <deque>
 #include <functional>
 #include <memory>
 #include <string>
@@ -19,52 +18,56 @@ namespace proxy::net {
 
 class UpstreamSession : public std::enable_shared_from_this<UpstreamSession> {
 public:
-    static constexpr auto kIoTimeout = std::chrono::seconds(10); // 504 Gateway Timeout threshold
-
     struct Callbacks {
-        std::function<void(const http::HttpResponseHead&, const std::string& serialized_headers)> on_headers;
+        std::function<void(const http::HttpResponseHead& head, const std::string& serialized_headers)> on_headers;
         std::function<void(std::vector<uint8_t>&& chunk)> on_body_chunk;
         std::function<void()> on_complete;
         std::function<void(int status_code, const std::string& reason)> on_error;
     };
 
-    UpstreamSession(EventLoop& loop,
-                    http::HttpRequest request,
-                    std::string serialized_request_headers,
-                    Callbacks callbacks);
+    static constexpr auto kIdleTimeout = std::chrono::seconds(10);
 
+    UpstreamSession(EventLoop& loop,
+                    DnsResolver& dns_resolver,
+                    http::HttpRequest request,
+                    std::string serialized_request,
+                    Callbacks callbacks);
     ~UpstreamSession();
 
     UpstreamSession(const UpstreamSession&) = delete;
     UpstreamSession& operator=(const UpstreamSession&) = delete;
 
     void start();
-    void appendRequestBody(std::vector<uint8_t>&& chunk);
-    void setReadPaused(bool paused);
     void cancel();
+    void setReadPaused(bool paused);
 
 private:
     enum class State {
         Init,
+        ResolvingDns,
         Connecting,
         ActiveIo,
         Finished
     };
 
-    void scheduleWatchdog();
-    void touchActivity();
+    void onDnsResolved(DnsResult dns);
     void tryConnectNextEndpoint();
+    void onConnected();
     void handleSocketEvent(short revents);
-    void handleConnectCompletion();
     void handleWrite();
     void handleRead();
-    void processIncomingBytes(const uint8_t* data, size_t len);
-    void updatePollEvents();
-    void fail(int status_code, const std::string& reason);
-    void succeed();
+    void processBodyBytes(const uint8_t* data, size_t len);
+    void updateSocketEvents();
+
+    void touchActivity() noexcept;
+    void scheduleWatchdog();
     void cleanupSocket();
 
+    void complete();
+    void fail(int status_code, const std::string& reason);
+
     EventLoop& loop_;
+    DnsResolver& dns_resolver_;
     http::HttpRequest request_;
     Callbacks callbacks_;
 
@@ -73,20 +76,15 @@ private:
     size_t next_endpoint_idx_ = 0;
 
     Socket sock_;
-    bool connect_in_progress_ = false;
+    std::string write_buffer_;
+    size_t write_offset_ = 0;
     bool read_paused_ = false;
 
-    std::deque<std::vector<uint8_t>> write_queue_;
-    size_t front_write_offset_ = 0;
-
     http::HttpResponseParser response_parser_;
-    http::ChunkedDecoder chunked_decoder_;
     size_t body_bytes_received_ = 0;
 
     EventLoop::Clock::time_point last_activity_;
-    bool watchdog_scheduled_ = false;
-    
     std::shared_ptr<UpstreamSession> self_keepalive_;
 };
 
-} // namespace proxy::net
+}

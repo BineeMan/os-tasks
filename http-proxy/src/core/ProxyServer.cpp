@@ -2,13 +2,13 @@
 
 #include "core/Logger.hpp"
 #include "http/HttpBuilder.hpp"
-
+#include <sys/resource.h>
 #include <algorithm>
 #include <csignal>
 #include <sys/socket.h>
 
 namespace proxy::core {
-    ProxyServer::ProxyServer(const Config &config)
+    ProxyServer::ProxyServer(const Config& config)
         : config_(config),
           listener_(net::Socket::createTcpListener(config_.port, config_.listen_backlog)),
           cache_manager_(config_.cache_initial_size,
@@ -16,6 +16,17 @@ namespace proxy::core {
                          std::chrono::seconds(config_.cache_ttl_seconds)),
           cache_gc_worker_(cache_manager_),
           worker_sessions_(config_.max_client_threads) {
+        rlimit rl{};
+        if (::getrlimit(RLIMIT_NOFILE, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY) {
+            size_t safe_cap = 32;
+            constexpr rlim_t kReservedFds = 64;
+            if (rl.rlim_cur > kReservedFds) {
+                const size_t available = rl.rlim_cur - kReservedFds;
+                safe_cap = std::max(static_cast<size_t>(32), available / 2);
+            }
+
+            config_.max_active_sessions = std::min(config_.max_active_sessions, safe_cap);
+        }
         cache_gc_worker_.start();
 
         upstream_thread_ = std::thread([this]() {
@@ -27,7 +38,7 @@ namespace proxy::core {
 
         for (size_t i = 0; i < config_.max_client_threads; ++i) {
             auto loop = std::make_unique<net::EventLoop>();
-            net::EventLoop *loop_ptr = loop.get();
+            net::EventLoop* loop_ptr = loop.get();
             worker_loops_.push_back(std::move(loop));
             worker_threads_.emplace_back([loop_ptr]() {
                 loop_ptr->run();
@@ -40,7 +51,7 @@ namespace proxy::core {
     }
 
     void ProxyServer::run() {
-        auto &log = Logger::instance();
+        auto& log = Logger::instance();
         log.notice("Caching HTTP proxy listening on port " + std::to_string(config_.port) +
                    " (client_threads=" + std::to_string(config_.max_client_threads) +
                    ", cache_init=" + std::to_string(config_.cache_initial_size) +
@@ -70,7 +81,7 @@ namespace proxy::core {
         gracefulShutdown();
     }
 
-    void ProxyServer::rejectWith503(net::Socket client_sock, const std::string &client_addr) {
+    void ProxyServer::rejectWith503(net::Socket client_sock, const std::string& client_addr) {
         Logger::instance().warn(
             "Active session limit reached (" + std::to_string(config_.max_active_sessions) +
             "), rejecting client " + client_addr + " with 503 Service Unavailable",
@@ -83,12 +94,12 @@ namespace proxy::core {
         client_sock.close();
     }
 
-    void ProxyServer::registerSession(size_t worker_idx, const std::shared_ptr<net::ClientSession> &session) {
+    void ProxyServer::registerSession(size_t worker_idx, const std::shared_ptr<net::ClientSession>& session) {
         std::lock_guard<std::mutex> lock(sessions_mutex_);
         worker_sessions_[worker_idx].insert(session);
     }
 
-    void ProxyServer::unregisterSession(size_t worker_idx, const std::shared_ptr<net::ClientSession> &session) {
+    void ProxyServer::unregisterSession(size_t worker_idx, const std::shared_ptr<net::ClientSession>& session) {
         bool all_drained = false;
         {
             std::lock_guard<std::mutex> lock(sessions_mutex_);
@@ -104,12 +115,10 @@ namespace proxy::core {
         }
     }
 
-    void ProxyServer::registerUpstream(const std::shared_ptr<net::UpstreamSession> &upstream) {
+    void ProxyServer::registerUpstream(const std::shared_ptr<net::UpstreamSession>& upstream) {
         std::lock_guard<std::mutex> lock(upstream_sessions_mutex_);
-        active_upstreams_.erase(
-            std::remove_if(active_upstreams_.begin(), active_upstreams_.end(),
-                           [](const auto &weak_up) { return weak_up.expired(); }),
-            active_upstreams_.end());
+        std::erase_if(active_upstreams_,
+                      [](const auto& weak_up) { return weak_up.expired(); });
         active_upstreams_.push_back(upstream);
     }
 
@@ -119,7 +128,7 @@ namespace proxy::core {
             std::optional<net::Socket> client_opt;
             try {
                 client_opt = listener_.acceptClient(&client_addr);
-            } catch (const std::exception &ex) {
+            } catch (const std::exception& ex) {
                 Logger::instance().error(std::string("acceptClient failed: ") + ex.what(), listener_.fd());
                 break;
             }
@@ -136,7 +145,7 @@ namespace proxy::core {
             }
 
             const size_t worker_idx = next_worker_.fetch_add(1, std::memory_order_relaxed) % worker_loops_.size();
-            net::EventLoop &target_loop = *worker_loops_[worker_idx];
+            net::EventLoop& target_loop = *worker_loops_[worker_idx];
 
             active_sessions_count_.fetch_add(1, std::memory_order_acq_rel);
 
@@ -152,13 +161,14 @@ namespace proxy::core {
                 auto session = std::make_shared<net::ClientSession>(
                     target_loop,
                     upstream_loop_,
+                    dns_resolver_,
                     cache_manager_,
                     std::move(*shared_sock),
                     std::move(addr),
                     [this, worker_idx, weak_holder]() {
                         unregisterSession(worker_idx, weak_holder->lock());
                     },
-                    [this](const std::shared_ptr<net::UpstreamSession> &upstream) {
+                    [this](const std::shared_ptr<net::UpstreamSession>& upstream) {
                         registerUpstream(upstream);
                     });
                 *weak_holder = session;
@@ -175,7 +185,7 @@ namespace proxy::core {
             return;
         }
 
-        auto &log = Logger::instance();
+        auto& log = Logger::instance();
 
         // 1. Stop accepting new connections
         if (listener_.valid()) {
@@ -192,7 +202,7 @@ namespace proxy::core {
                     std::lock_guard<std::mutex> lock(sessions_mutex_);
                     snapshot.assign(worker_sessions_[i].begin(), worker_sessions_[i].end());
                 }
-                for (auto &sess: snapshot) {
+                for (auto& sess: snapshot) {
                     sess->forceClose();
                 }
             });
@@ -208,11 +218,12 @@ namespace proxy::core {
 
         // 3. Stop GC worker and DNS resolver before tearing down event loops
         cache_gc_worker_.stop();
+        dns_resolver_.stop();
 
         // 4. Cancel any background upstream fetches and stop upstream loop
         upstream_loop_.post([this]() {
             std::lock_guard<std::mutex> lock(upstream_sessions_mutex_);
-            for (auto &weak_up: active_upstreams_) {
+            for (auto& weak_up: active_upstreams_) {
                 if (auto up = weak_up.lock()) {
                     up->cancel();
                 }
@@ -226,10 +237,10 @@ namespace proxy::core {
         }
 
         // 5. Stop and join all client worker loops
-        for (auto &loop: worker_loops_) {
+        for (auto& loop: worker_loops_) {
             loop->stop();
         }
-        for (auto &t: worker_threads_) {
+        for (auto& t: worker_threads_) {
             if (t.joinable()) {
                 t.join();
             }
@@ -237,4 +248,4 @@ namespace proxy::core {
         log.notice("All threads have finished");
         log.notice("Proxy finished");
     }
-} // namespace proxy::core
+}

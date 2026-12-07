@@ -21,4 +21,4 @@ namespace proxy::core {
         static size_t parseSizeWithSuffix(const std::string& value);
     };
 
-} // namespace proxy::core
+}

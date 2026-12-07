@@ -27,4 +27,4 @@ namespace proxy::cache {
         std::thread thread_;
     };
 
-} // namespace proxy::cache
+}

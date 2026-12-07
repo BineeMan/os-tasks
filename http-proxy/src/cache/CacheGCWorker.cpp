@@ -48,4 +48,4 @@ namespace proxy::cache {
         core::Logger::instance().debug("CacheGCWorker thread stopped");
     }
 
-} // namespace proxy::cache
+}

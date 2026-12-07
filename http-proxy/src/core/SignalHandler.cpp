@@ -65,4 +65,4 @@ namespace proxy::core {
         return static_cast<int>(info.ssi_signo);
     }
 
-} // namespace proxy::core
+}

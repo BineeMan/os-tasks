@@ -18,7 +18,7 @@ namespace proxy::cache {
 class CacheManager {
 public:
     struct LookupResult {
-        std::shared_ptr<CacheEntry> entry;
+        std::shared_ptr<CacheEntry> cache_data;
         bool is_leader = false; // True if caller must start upstream fetch
     };
 
@@ -48,9 +48,12 @@ public:
 
 private:
     struct MapNode {
-        std::shared_ptr<CacheEntry> entry;
+        std::shared_ptr<CacheEntry> cache_data;
         std::list<std::string>::iterator lru_it;
     };
+    mutable std::mutex mutex_;
+    std::unordered_map<std::string, MapNode> cache_entries_;
+    std::list<std::string> lru_list_; // Front = most recently used, Back = least recently used
 
     void onEntryBytesDelta(ssize_t delta);
 
@@ -61,12 +64,9 @@ private:
     std::atomic<size_t> allocated_capacity_;
     std::atomic<size_t> used_bytes_{0};
 
-    mutable std::mutex mutex_;
-    std::unordered_map<std::string, MapNode> entries_;
-    std::list<std::string> lru_list_; // Front = most recently used, Back = least recently used
 
     mutable std::mutex gc_mutex_;
-    std::condition_variable gc_cv_;
+    std::condition_variable gc_condition_variable_;
     bool gc_wakeup_flag_ = false;
 };
 

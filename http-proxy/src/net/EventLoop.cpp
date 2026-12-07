@@ -123,7 +123,7 @@ int EventLoop::computePollTimeoutMs() const {
     return static_cast<int>(std::min<int64_t>(diff + 1, 60000));
 }
 
-void EventLoop::drainTasks() {
+void EventLoop::completeTasks() {
     std::vector<Task> tasks;
     {
         std::lock_guard<std::mutex> lock(task_mutex_);
@@ -197,12 +197,12 @@ void EventLoop::run() {
             }
         }
 
-        drainTasks();
+        completeTasks();
         processTimers();
     }
 
     // Drain any final tasks queued right before stop()
-    drainTasks();
+    completeTasks();
     cleanupRemovedFds();
 }
 
