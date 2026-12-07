@@ -10,7 +10,7 @@
 namespace proxy::core {
     ProxyServer::ProxyServer(const Config& config)
         : config_(config),
-          listener_(net::Socket::createTcpListener(config_.port, config_.listen_backlog)),
+          listener_socket_(net::Socket::createTcpListener(config_.port, config_.listen_backlog)),
           cache_manager_(config_.cache_initial_size,
                          config_.cache_max_size,
                          std::chrono::seconds(config_.cache_ttl_seconds)),
@@ -33,14 +33,14 @@ namespace proxy::core {
             upstream_loop_.run();
         });
 
-        worker_loops_.reserve(config_.max_client_threads);
-        worker_threads_.reserve(config_.max_client_threads);
+        client_worker_loops_.reserve(config_.max_client_threads);
+        client_worker_threads_.reserve(config_.max_client_threads);
 
         for (size_t i = 0; i < config_.max_client_threads; ++i) {
             auto loop = std::make_unique<net::EventLoop>();
             net::EventLoop* loop_ptr = loop.get();
-            worker_loops_.push_back(std::move(loop));
-            worker_threads_.emplace_back([loop_ptr]() {
+            client_worker_loops_.push_back(std::move(loop));
+            client_worker_threads_.emplace_back([loop_ptr]() {
                 loop_ptr->run();
             });
         }
@@ -51,33 +51,32 @@ namespace proxy::core {
     }
 
     void ProxyServer::run() {
-        auto& log = Logger::instance();
-        log.notice("Caching HTTP proxy listening on port " + std::to_string(config_.port) +
+        Logger::instance().notice("Caching HTTP proxy listening on port " + std::to_string(config_.port) +
                    " (client_threads=" + std::to_string(config_.max_client_threads) +
                    ", cache_init=" + std::to_string(config_.cache_initial_size) +
                    ", cache_max=" + std::to_string(config_.cache_max_size) +
                    ", ttl=" + std::to_string(config_.cache_ttl_seconds) + "s)",
-                   listener_.fd());
+                   listener_socket_.fd());
 
-        acceptor_loop_.addFd(listener_.fd(), POLLIN, [this](short returned_events) {
+        acceptor_event_loop_.addFd(listener_socket_.fd(), POLLIN, [this](short returned_events) {
             if (returned_events & POLLIN) {
                 handleAccept();
             }
         });
 
-        acceptor_loop_.addFd(signal_handler_.fd(), POLLIN, [this](short returned_events) {
+        acceptor_event_loop_.addFd(signal_handler_.fd(), POLLIN, [this](short returned_events) {
             if (returned_events & POLLIN) {
                 int sig = signal_handler_.readSignal();
                 if (sig == SIGINT || sig == SIGTERM) {
                     Logger::instance().notice(
                         std::string("Received shutdown signal (") +
                         (sig == SIGINT ? "SIGINT" : "SIGTERM") + ")");
-                    acceptor_loop_.stop();
+                    acceptor_event_loop_.stop();
                 }
             }
         });
 
-        acceptor_loop_.run();
+        acceptor_event_loop_.run();
         gracefulShutdown();
     }
 
@@ -85,24 +84,25 @@ namespace proxy::core {
         Logger::instance().warn(
             "Active session limit reached (" + std::to_string(config_.max_active_sessions) +
             "), rejecting client " + client_addr + " with 503 Service Unavailable",
-            client_sock.fd());
+            client_sock.fd()
+        );
 
-        const std::string resp = http::HttpBuilder::serviceUnavailable(
+        const std::string response = http::HttpBuilder::serviceUnavailable(
             "Maximum concurrent session limit reached. Please retry later.");
-        ssize_t sent = ::send(client_sock.fd(), resp.data(), resp.size(), MSG_NOSIGNAL);
+        const ssize_t sent = ::send(client_sock.fd(), response.data(), response.size(), MSG_NOSIGNAL);
         (void) sent;
         client_sock.close();
     }
 
     void ProxyServer::registerSession(size_t worker_idx, const std::shared_ptr<net::ClientSession>& session) {
-        std::lock_guard<std::mutex> lock(sessions_mutex_);
+        std::lock_guard lock(sessions_mutex_);
         worker_sessions_[worker_idx].insert(session);
     }
 
     void ProxyServer::unregisterSession(size_t worker_idx, const std::shared_ptr<net::ClientSession>& session) {
         bool all_drained = false;
         {
-            std::lock_guard<std::mutex> lock(sessions_mutex_);
+            std::lock_guard lock(sessions_mutex_);
             if (session) {
                 worker_sessions_[worker_idx].erase(session);
             }
@@ -116,7 +116,7 @@ namespace proxy::core {
     }
 
     void ProxyServer::registerUpstream(const std::shared_ptr<net::UpstreamSession>& upstream) {
-        std::lock_guard<std::mutex> lock(upstream_sessions_mutex_);
+        std::lock_guard lock(upstream_sessions_mutex_);
         std::erase_if(active_upstreams_,
                       [](const auto& weak_up) { return weak_up.expired(); });
         active_upstreams_.push_back(upstream);
@@ -125,27 +125,27 @@ namespace proxy::core {
     void ProxyServer::handleAccept() {
         while (!shutting_down_.load(std::memory_order_acquire)) {
             std::string client_addr;
-            std::optional<net::Socket> client_opt;
+            std::optional<net::Socket> client_socket_opt;
             try {
-                client_opt = listener_.acceptClient(&client_addr);
+                client_socket_opt = listener_socket_.acceptClient(&client_addr);
             } catch (const std::exception& ex) {
-                Logger::instance().error(std::string("acceptClient failed: ") + ex.what(), listener_.fd());
+                Logger::instance().error(std::string("acceptClient failed: ") + ex.what(), listener_socket_.fd());
                 break;
             }
 
-            if (!client_opt.has_value()) {
+            if (!client_socket_opt.has_value()) {
                 break;
             }
 
-            net::Socket client_sock = std::move(*client_opt);
+            net::Socket client_sock = std::move(*client_socket_opt);
 
             if (active_sessions_count_.load(std::memory_order_acquire) >= config_.max_active_sessions) {
                 rejectWith503(std::move(client_sock), client_addr);
                 continue;
             }
 
-            const size_t worker_idx = next_worker_.fetch_add(1, std::memory_order_relaxed) % worker_loops_.size();
-            net::EventLoop& target_loop = *worker_loops_[worker_idx];
+            const size_t worker_idx = next_worker_.fetch_add(1, std::memory_order_relaxed) % client_worker_loops_.size();
+            net::EventLoop& target_loop = *client_worker_loops_[worker_idx];
 
             active_sessions_count_.fetch_add(1, std::memory_order_acq_rel);
 
@@ -188,15 +188,15 @@ namespace proxy::core {
         auto& log = Logger::instance();
 
         // 1. Stop accepting new connections
-        if (listener_.valid()) {
-            acceptor_loop_.removeFd(listener_.fd());
-            listener_.close();
+        if (listener_socket_.valid()) {
+            acceptor_event_loop_.removeFd(listener_socket_.fd());
+            listener_socket_.close();
         }
-        acceptor_loop_.removeFd(signal_handler_.fd());
+        acceptor_event_loop_.removeFd(signal_handler_.fd());
 
         // 2. Force-close all active client sessions
-        for (size_t i = 0; i < worker_loops_.size(); ++i) {
-            worker_loops_[i]->post([this, i]() {
+        for (size_t i = 0; i < client_worker_loops_.size(); ++i) {
+            client_worker_loops_[i]->post([this, i]() {
                 std::vector<std::shared_ptr<net::ClientSession> > snapshot;
                 {
                     std::lock_guard<std::mutex> lock(sessions_mutex_);
@@ -237,10 +237,10 @@ namespace proxy::core {
         }
 
         // 5. Stop and join all client worker loops
-        for (auto& loop: worker_loops_) {
+        for (auto& loop: client_worker_loops_) {
             loop->stop();
         }
-        for (auto& t: worker_threads_) {
+        for (auto& t: client_worker_threads_) {
             if (t.joinable()) {
                 t.join();
             }

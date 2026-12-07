@@ -16,7 +16,11 @@ namespace proxy::cache {
         if (!running_.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
             return;
         }
-        thread_ = std::thread([this]() { threadLoop(); });
+        thread_ = std::thread(
+            [this]() {
+                threadLoop();
+            }
+        );
     }
 
     void CacheGCWorker::stop() {

@@ -53,7 +53,7 @@ namespace proxy::net {
         struct Task {
             std::string host;
             uint16_t port = 80;
-            EventLoop *target_loop = nullptr;
+            EventLoop *target_event_loop = nullptr;
             ResolveCallback callback;
         };
 

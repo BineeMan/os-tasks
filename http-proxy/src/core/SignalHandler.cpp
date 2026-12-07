@@ -29,9 +29,8 @@ namespace proxy::core {
         }
 
         sigset_t mask = createTerminationMask();
-        int rc = pthread_sigmask(SIG_BLOCK, &mask, nullptr);
-        if (rc != 0) {
-            throw std::system_error(rc, std::generic_category(), "pthread_sigmask");
+        if (const int code = pthread_sigmask(SIG_BLOCK, &mask, nullptr); code != 0) {
+            throw std::system_error(code, std::generic_category(), "pthread_sigmask");
         }
     }
 
@@ -51,7 +50,7 @@ namespace proxy::core {
     }
 
     int SignalHandler::readSignal() {
-        signalfd_siginfo info{};
+        signalfd_siginfo info{ };
         ssize_t n = ::read(sfd_, &info, sizeof(info));
         if (n < 0) {
             if (errno == EAGAIN || errno == EWOULDBLOCK) {

@@ -57,21 +57,21 @@ Socket Socket::createTcpListener(uint16_t port, int backlog) {
     Socket sock = createNonBlockingTcp(AF_INET);
 
     int opt = 1;
-    if (::setsockopt(sock.fd(), SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt)) < 0) {
-        throw std::system_error(errno, std::generic_category(), "setsockopt(SO_REUSEADDR)");
+    if (const int code = ::setsockopt(sock.fd(), SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt)) < 0) {
+        throw std::system_error(code, std::generic_category(), "setsockopt(SO_REUSEADDR)");
     }
 
-    sockaddr_in addr{};
+    sockaddr_in addr{ };
     addr.sin_family = AF_INET;
     addr.sin_addr.s_addr = htonl(INADDR_ANY);
     addr.sin_port = htons(port);
 
-    if (::bind(sock.fd(), reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) < 0) {
-        throw std::system_error(errno, std::generic_category(), "bind");
+    if (const int code = ::bind(sock.fd(), reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) < 0) {
+        throw std::system_error(code, std::generic_category(), "bind");
     }
 
-    if (::listen(sock.fd(), backlog) < 0) {
-        throw std::system_error(errno, std::generic_category(), "listen");
+    if (const int code = ::listen(sock.fd(), backlog) < 0) {
+        throw std::system_error(code, std::generic_category(), "listen");
     }
 
     return sock;

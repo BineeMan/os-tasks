@@ -36,7 +36,7 @@ void EventLoop::addFd(int fd, short events, EventCallback cb) {
         fd_handler->second.removed = false;
         return;
     }
-    handlers_.emplace(fd, FdHandler{events, std::move(cb), false});
+    handlers_.emplace(fd, FdHandler{.events = events, .callback = std::move(cb), .removed = false});
 }
 
 void EventLoop::updateFd(int fd, short events) {
@@ -92,10 +92,10 @@ void EventLoop::handleWakeup() {
 }
 
 void EventLoop::runAfter(std::chrono::milliseconds delay, Task cb) {
-    timers_.push(TimerItem{
-        Clock::now() + delay,
-        next_timer_id_++,
-        std::move(cb)
+    timers_.push(TimerItem {
+        .deadline = Clock::now() + delay,
+        .id = next_timer_id_++,
+        .callback = std::move(cb)
     });
 }
 

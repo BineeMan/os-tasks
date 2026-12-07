@@ -56,11 +56,12 @@ namespace proxy::cache {
     }
 
     void CacheEntry::notifySubscribersLocked(
-        std::vector<std::pair<net::EventLoop *, std::function<void()> > >& out) {
+        std::vector<std::pair<net::EventLoop*, std::function<void()>>>& out
+    ) {
         out.reserve(subscribers_.size());
         for (const auto& sub: subscribers_) {
-            if (sub.loop && sub.on_update) {
-                out.emplace_back(sub.loop, sub.on_update);
+            if (sub.event_loop && sub.on_update) {
+                out.emplace_back(sub.event_loop, sub.on_update);
             }
         }
     }
@@ -83,7 +84,7 @@ namespace proxy::cache {
             std::lock_guard<std::mutex> lock(mutex_);
             id = next_sub_id_++;
             subscribers_.push_back(Subscriber{
-                .id = id, .loop = loop, .on_update = on_update, .read_offset = 0, .paused = false
+                .id = id, .event_loop = loop, .on_update = on_update, .read_offset = 0, .paused = false
             });
 
             if (headers_ready_ || state_ == State::Complete || state_ == State::Failed) {
@@ -112,7 +113,7 @@ namespace proxy::cache {
 
             if (state_ == State::Bypassed) {
                 trimBypassedBufferLocked();
-                bool prev_paused = upstream_paused_;
+                const bool prev_paused = upstream_paused_;
                 evaluateUpstreamBackpressureLocked();
                 if (prev_paused != upstream_paused_ && pause_upstream_cb_) {
                     pause_changed = true;
@@ -226,38 +227,40 @@ namespace proxy::cache {
         upstream_paused_ = any_paused || (data_.size() > 512 * 1024);
     }
 
-    void CacheEntry::onUpstreamHeaders(const http::HttpResponseHead& head, std::string serialized_headers) {
-        std::vector<std::pair<net::EventLoop *, std::function<void()> > > targets;
+    // принимает от UpstreamSession распарсенные и готовые к отправке заголовки ответа сервера,
+    // решает, можно ли кэшировать этот ресурс, и будит всех ожидающих клиентов.
+    void CacheEntry::onUpstreamHeaders(const http::HttpResponseHead& http_head, std::string serialized_headers) {
+        std::vector<std::pair<net::EventLoop*, std::function<void()>>> targets;
         bool should_invalidate = false;
         CancelUpstreamCallback cancel_cb;
 
         {
-            std::lock_guard<std::mutex> lock(mutex_);
+            std::lock_guard lock(mutex_);
             if (state_ == State::Failed) {
                 return;
             }
 
             serialized_headers_ = std::move(serialized_headers);
-            content_type_ = head.content_type;
+            content_type_ = http_head.content_type;
             headers_ready_ = true;
 
             // Only HTTP 200 responses within max_cache_size are cached.
-            const bool non_cacheable_status = (head.status_code != 200);
+            const bool non_cacheable_status = (http_head.status_code != 200);
             const bool exceeds_max_size =
-                    head.content_length.has_value() && (*head.content_length > max_cache_size_);
+                    http_head.content_length.has_value() && (*http_head.content_length > max_cache_size_);
 
             if (non_cacheable_status || exceeds_max_size) {
                 if (exceeds_max_size) {
                     core::Logger::instance().info(
-                        "Resource exceeds --cache-max-size (" + std::to_string(*head.content_length) +
+                        "Resource exceeds --cache-max-size (" + std::to_string(*http_head.content_length) +
                         " > " + std::to_string(max_cache_size_) + "), streaming without caching",
                         -1, url_);
                 }
                 switchToBypassedLocked(cancel_cb);
                 should_invalidate = true;
             } else {
-                if (head.content_length.has_value() && *head.content_length > 0) {
-                    data_.reserve(*head.content_length);
+                if (http_head.content_length.has_value() && *http_head.content_length > 0) {
+                    data_.reserve(*http_head.content_length);
                 }
                 updateAccountedBytesLocked(serialized_headers_.size());
             }
@@ -335,7 +338,7 @@ namespace proxy::cache {
     }
 
     void CacheEntry::markComplete() {
-        std::vector<std::pair<net::EventLoop *, std::function<void()> > > targets;
+        std::vector<std::pair<net::EventLoop*, std::function<void()>>> targets;
 
         {
             std::lock_guard<std::mutex> lock(mutex_);
@@ -438,7 +441,7 @@ namespace proxy::cache {
     }
 
     bool CacheEntry::isReusableForNewReader(Clock::time_point now) const {
-        std::lock_guard<std::mutex> lock(mutex_);
+        std::lock_guard lock(mutex_);
         if (state_ == State::Loading) {
             return true;
         }

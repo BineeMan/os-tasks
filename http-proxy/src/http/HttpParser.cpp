@@ -145,7 +145,7 @@ namespace proxy::http {
         if (method != "GET") {
             return false;
         }
-        if (version != "HTTP/1.0") {
+        if (version != "HTTP/1.0" && version != "HTTP/1.1") {
             return false;
         }
 
@@ -341,7 +341,7 @@ namespace proxy::http {
         }
 
         std::string_view version = line.substr(0, sp1);
-        if (version != "HTTP/1.0") {
+        if (version != "HTTP/1.0" && version != "HTTP/1.1") {
             return false;
         }
         head_.http_version = std::string(version);

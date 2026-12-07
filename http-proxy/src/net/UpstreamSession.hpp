@@ -59,14 +59,14 @@ private:
     void processBodyBytes(const uint8_t* data, size_t len);
     void updateSocketEvents();
 
-    void touchActivity() noexcept;
-    void scheduleWatchdog();
+    void resetLastActivity() noexcept;
+    void addScheduleWatchdogTimer();
     void cleanupSocket();
 
     void complete();
     void fail(int status_code, const std::string& reason);
 
-    EventLoop& loop_;
+    EventLoop& event_loop_;
     DnsResolver& dns_resolver_;
     http::HttpRequest request_;
     Callbacks callbacks_;
@@ -75,7 +75,7 @@ private:
     std::vector<ResolvedEndpoint> endpoints_;
     size_t next_endpoint_idx_ = 0;
 
-    Socket sock_;
+    Socket socket_;
     std::string write_buffer_;
     size_t write_offset_ = 0;
     bool read_paused_ = false;

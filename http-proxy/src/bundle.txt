@@ -59,25 +59,26 @@ namespace proxy::cache {
     }
 
     void CacheEntry::notifySubscribersLocked(
-        std::vector<std::pair<net::EventLoop *, std::function<void()> > > &out) {
+        std::vector<std::pair<net::EventLoop*, std::function<void()>>>& out
+    ) {
         out.reserve(subscribers_.size());
-        for (const auto &sub: subscribers_) {
-            if (sub.loop && sub.on_update) {
-                out.emplace_back(sub.loop, sub.on_update);
+        for (const auto& sub: subscribers_) {
+            if (sub.event_loop && sub.on_update) {
+                out.emplace_back(sub.event_loop, sub.on_update);
             }
         }
     }
 
     void CacheEntry::dispatchNotifications(
-        std::vector<std::pair<net::EventLoop *, std::function<void()> > > &targets) {
-        for (auto &[loop, cb]: targets) {
+        std::vector<std::pair<net::EventLoop *, std::function<void()> > >& targets) {
+        for (auto& [loop, cb]: targets) {
             if (loop && cb) {
                 loop->post(std::move(cb));
             }
         }
     }
 
-    uint64_t CacheEntry::subscribe(net::EventLoop *loop, std::function<void()> on_update) {
+    uint64_t CacheEntry::subscribe(net::EventLoop* loop, std::function<void()> on_update) {
         uint64_t id = 0;
         bool notify_immediately = false;
         std::function<void()> immediate_cb;
@@ -85,7 +86,9 @@ namespace proxy::cache {
         {
             std::lock_guard<std::mutex> lock(mutex_);
             id = next_sub_id_++;
-            subscribers_.push_back(Subscriber{id, loop, on_update, 0, false});
+            subscribers_.push_back(Subscriber{
+                .id = id, .event_loop = loop, .on_update = on_update, .read_offset = 0, .paused = false
+            });
 
             if (headers_ready_ || state_ == State::Complete || state_ == State::Failed) {
                 notify_immediately = true;
@@ -106,14 +109,14 @@ namespace proxy::cache {
 
         {
             std::lock_guard<std::mutex> lock(mutex_);
-            subscribers_.erase(
-                std::remove_if(subscribers_.begin(), subscribers_.end(),
-                               [sub_id](const Subscriber &s) { return s.id == sub_id; }),
-                subscribers_.end());
+            std::erase_if(
+                subscribers_,
+                [sub_id](const Subscriber& s) { return s.id == sub_id; }
+            );
 
             if (state_ == State::Bypassed) {
                 trimBypassedBufferLocked();
-                bool prev_paused = upstream_paused_;
+                const bool prev_paused = upstream_paused_;
                 evaluateUpstreamBackpressureLocked();
                 if (prev_paused != upstream_paused_ && pause_upstream_cb_) {
                     pause_changed = true;
@@ -135,7 +138,7 @@ namespace proxy::cache {
 
         {
             std::lock_guard<std::mutex> lock(mutex_);
-            for (auto &sub: subscribers_) {
+            for (auto& sub: subscribers_) {
                 if (sub.id == sub_id) {
                     sub.read_offset = offset;
                     sub.paused = backpressure_paused;
@@ -180,7 +183,7 @@ namespace proxy::cache {
         }
     }
 
-    void CacheEntry::switchToBypassedLocked(CancelUpstreamCallback &cancel_out) {
+    void CacheEntry::switchToBypassedLocked(CancelUpstreamCallback& cancel_out) {
         if (state_ == State::Bypassed) {
             return;
         }
@@ -202,7 +205,7 @@ namespace proxy::cache {
             return;
         }
         size_t min_offset = subscribers_.front().read_offset;
-        for (const auto &sub: subscribers_) {
+        for (const auto& sub: subscribers_) {
             min_offset = std::min(min_offset, sub.read_offset);
         }
         if (min_offset > base_offset_) {
@@ -218,7 +221,7 @@ namespace proxy::cache {
             return;
         }
         bool any_paused = false;
-        for (const auto &sub: subscribers_) {
+        for (const auto& sub: subscribers_) {
             if (sub.paused) {
                 any_paused = true;
                 break;
@@ -227,38 +230,40 @@ namespace proxy::cache {
         upstream_paused_ = any_paused || (data_.size() > 512 * 1024);
     }
 
-    void CacheEntry::onUpstreamHeaders(const http::HttpResponseHead &head, std::string serialized_headers) {
-        std::vector<std::pair<net::EventLoop *, std::function<void()> > > targets;
+    // принимает от UpstreamSession распарсенные и готовые к отправке заголовки ответа сервера,
+    // решает, можно ли кэшировать этот ресурс, и будит всех ожидающих клиентов.
+    void CacheEntry::onUpstreamHeaders(const http::HttpResponseHead& http_head, std::string serialized_headers) {
+        std::vector<std::pair<net::EventLoop*, std::function<void()>>> targets;
         bool should_invalidate = false;
         CancelUpstreamCallback cancel_cb;
 
         {
-            std::lock_guard<std::mutex> lock(mutex_);
+            std::lock_guard lock(mutex_);
             if (state_ == State::Failed) {
                 return;
             }
 
             serialized_headers_ = std::move(serialized_headers);
-            content_type_ = head.content_type;
+            content_type_ = http_head.content_type;
             headers_ready_ = true;
 
             // Only HTTP 200 responses within max_cache_size are cached.
-            const bool non_cacheable_status = (head.status_code != 200);
+            const bool non_cacheable_status = (http_head.status_code != 200);
             const bool exceeds_max_size =
-                    head.content_length.has_value() && (*head.content_length > max_cache_size_);
+                    http_head.content_length.has_value() && (*http_head.content_length > max_cache_size_);
 
             if (non_cacheable_status || exceeds_max_size) {
                 if (exceeds_max_size) {
                     core::Logger::instance().info(
-                        "Resource exceeds --cache-max-size (" + std::to_string(*head.content_length) +
+                        "Resource exceeds --cache-max-size (" + std::to_string(*http_head.content_length) +
                         " > " + std::to_string(max_cache_size_) + "), streaming without caching",
                         -1, url_);
                 }
                 switchToBypassedLocked(cancel_cb);
                 should_invalidate = true;
             } else {
-                if (head.content_length.has_value() && *head.content_length > 0) {
-                    data_.reserve(*head.content_length);
+                if (http_head.content_length.has_value() && *http_head.content_length > 0) {
+                    data_.reserve(*http_head.content_length);
                 }
                 updateAccountedBytesLocked(serialized_headers_.size());
             }
@@ -275,7 +280,7 @@ namespace proxy::cache {
         dispatchNotifications(targets);
     }
 
-    void CacheEntry::appendBodyChunk(std::vector<uint8_t> &&chunk) {
+    void CacheEntry::appendBodyChunk(std::vector<uint8_t>&& chunk) {
         if (chunk.empty()) {
             return;
         }
@@ -336,7 +341,7 @@ namespace proxy::cache {
     }
 
     void CacheEntry::markComplete() {
-        std::vector<std::pair<net::EventLoop *, std::function<void()> > > targets;
+        std::vector<std::pair<net::EventLoop*, std::function<void()>>> targets;
 
         {
             std::lock_guard<std::mutex> lock(mutex_);
@@ -439,7 +444,7 @@ namespace proxy::cache {
     }
 
     bool CacheEntry::isReusableForNewReader(Clock::time_point now) const {
-        std::lock_guard<std::mutex> lock(mutex_);
+        std::lock_guard lock(mutex_);
         if (state_ == State::Loading) {
             return true;
         }
@@ -474,117 +479,135 @@ namespace proxy::cache {
 #include <vector>
 
 namespace proxy::cache {
+    class CacheEntry {
+    public:
+        using Clock = std::chrono::steady_clock;
+        using BytesDeltaCallback = std::function<void(ssize_t delta)>;
+        using InvalidateCallback = std::function<void(const std::string& url, CacheEntry* self)>;
+        using PauseUpstreamCallback = std::function<void(bool paused)>;
+        using CancelUpstreamCallback = std::function<void()>;
 
-class CacheEntry {
-public:
-    using Clock = std::chrono::steady_clock;
-    using BytesDeltaCallback = std::function<void(ssize_t delta)>;
-    using InvalidateCallback = std::function<void(const std::string& url, CacheEntry* self)>;
-    using PauseUpstreamCallback = std::function<void(bool paused)>;
-    using CancelUpstreamCallback = std::function<void()>;
+        enum class State {
+            Loading,
+            Complete,
+            Failed,
+            Bypassed // Exceeds --cache-max-size or non-200 status: stream pass-through without storing in cache
+        };
 
-    enum class State {
-        Loading,
-        Complete,
-        Failed,
-        Bypassed // Exceeds --cache-max-size or non-200 status: stream pass-through without storing in cache
+        struct ReadResult {
+            std::vector<uint8_t> bytes;
+            bool eof = false;
+            bool has_error = false;
+            int error_code = 502;
+            std::string error_reason;
+        };
+
+        CacheEntry(std::string url,
+                   size_t max_cache_size,
+                   std::chrono::seconds ttl,
+                   BytesDeltaCallback on_bytes_delta,
+                   InvalidateCallback on_invalidate);
+
+        ~CacheEntry();
+
+        CacheEntry(const CacheEntry&) = delete;
+
+        CacheEntry& operator=(const CacheEntry&) = delete;
+
+        // Reader lifecycle
+        void addReader() noexcept;
+
+        void releaseReader() noexcept;
+
+        size_t activeReaders() const noexcept { return active_readers_.load(std::memory_order_acquire); }
+
+        uint64_t subscribe(net::EventLoop* loop, std::function<void()> on_update);
+
+        void unsubscribe(uint64_t sub_id);
+
+        void updateSubscriberOffset(uint64_t sub_id, size_t offset, bool backpressure_paused);
+
+        // Producer (UpstreamSession) interface
+        void setUpstreamPauseCallback(PauseUpstreamCallback cb);
+
+        void onUpstreamHeaders(const http::HttpResponseHead& http_head, std::string serialized_headers);
+
+        void appendBodyChunk(std::vector<uint8_t>&& chunk);
+
+        void markComplete();
+
+        void markError(int status_code, std::string reason);
+
+        void setUpstreamCancelCallback(CancelUpstreamCallback cb);
+
+        // Consumer (ClientSession) interface
+        std::optional<std::string> getHeadersIfReady() const;
+
+        ReadResult readFrom(size_t offset, size_t max_bytes) const;
+
+        // Cache metadata & GC inspection
+        const std::string& url() const noexcept { return url_; }
+        size_t accountedBytes() const noexcept { return accounted_bytes_.load(std::memory_order_acquire); }
+
+        bool isExpired(Clock::time_point now) const;
+
+        bool isReusableForNewReader(Clock::time_point now) const;
+
+        bool isBypassed() const;
+
+    private:
+        struct Subscriber {
+            uint64_t id = 0;
+            net::EventLoop* event_loop = nullptr;
+            std::function<void()> on_update;
+            size_t read_offset = 0;
+            bool paused = false;
+        };
+
+        void notifySubscribersLocked(std::vector<std::pair<net::EventLoop *, std::function<void()> > >& out);
+
+        void dispatchNotifications(std::vector<std::pair<net::EventLoop *, std::function<void()> > >& targets);
+
+        void updateAccountedBytesLocked(size_t new_accounted);
+
+        void switchToBypassedLocked(CancelUpstreamCallback& cancel_out);
+
+        void trimBypassedBufferLocked();
+
+        void evaluateUpstreamBackpressureLocked();
+
+        const std::string url_;
+        const size_t max_cache_size_;
+        const std::chrono::seconds ttl_;
+        BytesDeltaCallback on_bytes_delta_;
+        InvalidateCallback on_invalidate_;
+
+        mutable std::mutex mutex_;
+        State state_ = State::Loading;
+
+        bool headers_ready_ = false;
+        std::string serialized_headers_;
+        std::string content_type_;
+
+        std::vector<uint8_t> data_;
+        size_t base_offset_ = 0; // Non-zero only when Bypassed trims consumed prefix
+
+        int error_code_ = 502;
+        std::string error_reason_;
+
+        Clock::time_point expires_at_{};
+        std::atomic<size_t> active_readers_{0};
+        std::atomic<size_t> accounted_bytes_{0};
+
+        uint64_t next_sub_id_ = 1;
+        std::vector<Subscriber> subscribers_;
+
+        PauseUpstreamCallback pause_upstream_cb_;
+        CancelUpstreamCallback cancel_upstream_cb_;
+        bool upstream_paused_ = false;
     };
+}
 
-    struct ReadResult {
-        std::vector<uint8_t> bytes;
-        bool eof = false;
-        bool has_error = false;
-        int error_code = 502;
-        std::string error_reason;
-    };
-
-    CacheEntry(std::string url,
-               size_t max_cache_size,
-               std::chrono::seconds ttl,
-               BytesDeltaCallback on_bytes_delta,
-               InvalidateCallback on_invalidate);
-
-    ~CacheEntry();
-
-    CacheEntry(const CacheEntry&) = delete;
-    CacheEntry& operator=(const CacheEntry&) = delete;
-
-    // Reader lifecycle
-    void addReader() noexcept;
-    void releaseReader() noexcept;
-    size_t activeReaders() const noexcept { return active_readers_.load(std::memory_order_acquire); }
-
-    uint64_t subscribe(net::EventLoop* loop, std::function<void()> on_update);
-    void unsubscribe(uint64_t sub_id);
-    void updateSubscriberOffset(uint64_t sub_id, size_t offset, bool backpressure_paused);
-
-    // Producer (UpstreamSession) interface
-    void setUpstreamPauseCallback(PauseUpstreamCallback cb);
-    void onUpstreamHeaders(const http::HttpResponseHead& head, std::string serialized_headers);
-    void appendBodyChunk(std::vector<uint8_t>&& chunk);
-    void markComplete();
-    void markError(int status_code, std::string reason);
-    void setUpstreamCancelCallback(CancelUpstreamCallback cb);
-
-    // Consumer (ClientSession) interface
-    std::optional<std::string> getHeadersIfReady() const;
-    ReadResult readFrom(size_t offset, size_t max_bytes) const;
-
-    // Cache metadata & GC inspection
-    const std::string& url() const noexcept { return url_; }
-    size_t accountedBytes() const noexcept { return accounted_bytes_.load(std::memory_order_acquire); }
-    bool isExpired(Clock::time_point now) const;
-    bool isReusableForNewReader(Clock::time_point now) const;
-    bool isBypassed() const;
-
-private:
-    struct Subscriber {
-        uint64_t id = 0;
-        net::EventLoop* loop = nullptr;
-        std::function<void()> on_update;
-        size_t read_offset = 0;
-        bool paused = false;
-    };
-
-    void notifySubscribersLocked(std::vector<std::pair<net::EventLoop*, std::function<void()>>>& out);
-    void dispatchNotifications(std::vector<std::pair<net::EventLoop*, std::function<void()>>>& targets);
-    void updateAccountedBytesLocked(size_t new_accounted);
-    void switchToBypassedLocked(CancelUpstreamCallback& cancel_out);
-    void trimBypassedBufferLocked();
-    void evaluateUpstreamBackpressureLocked();
-
-    const std::string url_;
-    const size_t max_cache_size_;
-    const std::chrono::seconds ttl_;
-    BytesDeltaCallback on_bytes_delta_;
-    InvalidateCallback on_invalidate_;
-
-    mutable std::mutex mutex_;
-    State state_ = State::Loading;
-
-    bool headers_ready_ = false;
-    std::string serialized_headers_;
-    std::string content_type_;
-
-    std::vector<uint8_t> data_;
-    size_t base_offset_ = 0; // Non-zero only when Bypassed trims consumed prefix
-
-    int error_code_ = 502;
-    std::string error_reason_;
-
-    Clock::time_point expires_at_{};
-    std::atomic<size_t> active_readers_{0};
-    std::atomic<size_t> accounted_bytes_{0};
-
-    uint64_t next_sub_id_ = 1;
-    std::vector<Subscriber> subscribers_;
-
-    PauseUpstreamCallback pause_upstream_cb_;
-    CancelUpstreamCallback cancel_upstream_cb_;
-    bool upstream_paused_ = false;
-};
-
-} // namespace proxy::cache
 // ==================== ./cache/CacheGCWorker.cpp ====================
 
 // src/cache/CacheGCWorker.cpp
@@ -605,7 +628,11 @@ namespace proxy::cache {
         if (!running_.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
             return;
         }
-        thread_ = std::thread([this]() { threadLoop(); });
+        thread_ = std::thread(
+            [this]() {
+                threadLoop();
+            }
+        );
     }
 
     void CacheGCWorker::stop() {
@@ -637,7 +664,7 @@ namespace proxy::cache {
         core::Logger::instance().debug("CacheGCWorker thread stopped");
     }
 
-} // namespace proxy::cache
+}
 // ==================== ./cache/CacheGCWorker.hpp ====================
 
 // src/cache/CacheGCWorker.hpp
@@ -669,7 +696,7 @@ namespace proxy::cache {
         std::thread thread_;
     };
 
-} // namespace proxy::cache
+}
 // ==================== ./cache/CacheManager.cpp ====================
 
 // src/cache/CacheManager.cpp
@@ -681,8 +708,8 @@ namespace proxy::cache {
 
 namespace proxy::cache {
     CacheManager::CacheManager(size_t initial_size, size_t max_size, std::chrono::seconds ttl)
-        : initial_size_(initial_size),
-          max_size_(max_size),
+        : initial_cache_size_(initial_size),
+          cache_max_size_(max_size),
           ttl_(ttl),
           allocated_capacity_(initial_size) {
     }
@@ -690,45 +717,46 @@ namespace proxy::cache {
     CacheManager::LookupResult CacheManager::acquireOrCreate(const std::string& url) {
         const auto now = CacheEntry::Clock::now();
 
-        std::lock_guard<std::mutex> lock(mutex_);
-        auto it = entries_.find(url);
-        if (it != entries_.end()) {
+        std::lock_guard lock(mutex_);
+        auto it = cache_entries_.find(url);
+        if (it != cache_entries_.end()) {
             auto& node = it->second;
-            if (node.entry->isReusableForNewReader(now)) {
-                node.entry->addReader();
+            if (node.cache_data->isReusableForNewReader(now)) {
+                node.cache_data->addReader();
                 // Move to front of LRU
                 lru_list_.splice(lru_list_.begin(), lru_list_, node.lru_it);
                 core::Logger::instance().debug("Cache HIT / Singleflight join", -1, url);
-                return LookupResult{node.entry, false};
+                return LookupResult{.cache_data = node.cache_data, .is_leader = false};
             }
 
             // Entry expired or failed -> remove from map so a fresh fetch starts.
             // Existing active readers keep their shared_ptr<CacheEntry> safely.
             lru_list_.erase(node.lru_it);
-            entries_.erase(it);
+            cache_entries_.erase(it);
         }
 
         auto entry = std::make_shared<CacheEntry>(
             url,
-            max_size_,
+            cache_max_size_,
             ttl_,
             [this](ssize_t delta) { onEntryBytesDelta(delta); },
             [this](const std::string& u, CacheEntry* raw) { invalidateEntry(u, raw); });
 
         entry->addReader();
+
         lru_list_.push_front(url);
-        entries_.emplace(url, MapNode{entry, lru_list_.begin()});
+        cache_entries_.emplace(url, MapNode{entry, lru_list_.begin()});
 
         core::Logger::instance().debug("Cache MISS -> starting upstream fetch", -1, url);
-        return LookupResult{std::move(entry), true};
+        return LookupResult{.cache_data = std::move(entry), .is_leader = true};
     }
 
     void CacheManager::invalidateEntry(const std::string& url, CacheEntry* target) {
-        std::lock_guard<std::mutex> lock(mutex_);
-        auto it = entries_.find(url);
-        if (it != entries_.end() && it->second.entry.get() == target) {
+        std::lock_guard lock(mutex_);
+        auto it = cache_entries_.find(url);
+        if (it != cache_entries_.end() && it->second.cache_data.get() == target) {
             lru_list_.erase(it->second.lru_it);
-            entries_.erase(it);
+            cache_entries_.erase(it);
         }
     }
 
@@ -760,14 +788,14 @@ namespace proxy::cache {
 
     void CacheManager::notifyGcWorker() {
         {
-            std::lock_guard<std::mutex> lock(gc_mutex_);
+            std::lock_guard lock(gc_mutex_);
             gc_wakeup_flag_ = true;
         }
-        gc_cv_.notify_one();
+        gc_condition_variable_.notify_one();
     }
 
     void CacheManager::waitForGcTrigger(std::unique_lock<std::mutex>& lock, std::chrono::milliseconds timeout) {
-        gc_cv_.wait_for(lock, timeout, [this]() { return gc_wakeup_flag_; });
+        gc_condition_variable_.wait_for(lock, timeout, [this]() { return gc_wakeup_flag_; });
         gc_wakeup_flag_ = false;
     }
 
@@ -784,59 +812,63 @@ namespace proxy::cache {
         {
             std::lock_guard<std::mutex> lock(mutex_);
 
-            // 1. Dynamic segment expansion up to max_size_ before evicting live entries
-            size_t current_used = used_bytes_.load(std::memory_order_acquire);
-            size_t current_cap = allocated_capacity_.load(std::memory_order_acquire);
-            if (current_used > current_cap && current_cap < max_size_) {
-                size_t next_cap = std::min(max_size_, std::max(current_used, current_cap * 2));
-                allocated_capacity_.store(next_cap, std::memory_order_release);
+            // 1. Динамическое расширение сегмента памяти до max_size_ перед вытеснением живых записей
+            const size_t currently_used = used_bytes_.load(std::memory_order_acquire);
+            size_t current_capacity = allocated_capacity_.load(std::memory_order_acquire);
+            if (currently_used > current_capacity && current_capacity < cache_max_size_) {
+                size_t next_capacity = std::min(
+                    cache_max_size_,
+                    std::max(currently_used, current_capacity * 2)
+                );
+                allocated_capacity_.store(next_capacity, std::memory_order_release);
                 core::Logger::instance().notice(
-                    "Cache segment expanded: " + std::to_string(current_cap) + " -> " +
-                    std::to_string(next_cap) + " bytes (max=" + std::to_string(max_size_) + ")");
+                    "Cache segment expanded: " + std::to_string(current_capacity) + " -> " +
+                    std::to_string(next_capacity) + " bytes (max=" + std::to_string(cache_max_size_) + ")"
+                );
             }
 
-            // 2. Sweep expired entries that have NO active readers
-            for (auto it = entries_.begin(); it != entries_.end();) {
-                auto& entry = it->second.entry;
-                if (entry->isExpired(now) && entry->activeReaders() == 0) {
-                    core::Logger::instance().debug("GC removing expired cache entry", -1, entry->url());
-                    retired_entries.push_back(entry);
+            // 2. Очистка просроченных записей, у которых НЕТ активных читателей
+            for (auto it = cache_entries_.begin(); it != cache_entries_.end();) {
+                auto& cache_entry = it->second.cache_data;
+                if (cache_entry->isExpired(now) && cache_entry->activeReaders() == 0) {
+                    core::Logger::instance().debug("GC removing expired cache entry", -1, cache_entry->url());
+                    retired_entries.push_back(cache_entry);
                     lru_list_.erase(it->second.lru_it);
-                    it = entries_.erase(it);
+                    it = cache_entries_.erase(it);
                 } else {
                     ++it;
                 }
             }
 
-            // 3. Evict LRU entries with activeReaders() == 0 if memory exceeds allocated capacity
-            current_cap = allocated_capacity_.load(std::memory_order_acquire);
+            // 3. Вытеснение самых давно неиспользуемых записей (LRU) с activeReaders() == 0, если память все еще превышает выделенную емкость
+            current_capacity = allocated_capacity_.load(std::memory_order_acquire);
             size_t tracked_bytes = 0;
-            for (const auto& [u, node]: entries_) {
-                tracked_bytes += node.entry->accountedBytes();
+            for (const auto& [u, node]: cache_entries_) {
+                tracked_bytes += node.cache_data->accountedBytes();
             }
 
             auto lru_it = lru_list_.end();
-            while (tracked_bytes > current_cap && lru_it != lru_list_.begin()) {
+            while (tracked_bytes > current_capacity && lru_it != lru_list_.begin()) {
                 --lru_it;
-                auto map_it = entries_.find(*lru_it);
-                if (map_it == entries_.end()) {
+                auto map_it = cache_entries_.find(*lru_it);
+                if (map_it == cache_entries_.end()) {
                     lru_it = lru_list_.erase(lru_it);
                     continue;
                 }
-                auto& entry = map_it->second.entry;
+                auto& entry = map_it->second.cache_data;
                 if (entry->activeReaders() == 0) {
                     const size_t freed = entry->accountedBytes();
                     core::Logger::instance().debug(
                         "GC LRU evicting entry (" + std::to_string(freed) + " bytes)", -1, entry->url());
                     tracked_bytes = (tracked_bytes >= freed) ? (tracked_bytes - freed) : 0;
                     retired_entries.push_back(entry);
-                    entries_.erase(map_it);
+                    cache_entries_.erase(map_it);
                     lru_it = lru_list_.erase(lru_it);
                 }
             }
         }
 
-        // Destroy retired entries outside mutex_ so CacheEntry::~CacheEntry updates used_bytes_ lock-free
+        // Уничтожить списанные записи вне mutex_, чтобы деструктор CacheEntry::~CacheEntry обновлял used_bytes_ без блокировок
         retired_entries.clear();
     }
 }
@@ -863,7 +895,7 @@ namespace proxy::cache {
 class CacheManager {
 public:
     struct LookupResult {
-        std::shared_ptr<CacheEntry> entry;
+        std::shared_ptr<CacheEntry> cache_data;
         bool is_leader = false; // True if caller must start upstream fetch
     };
 
@@ -873,7 +905,7 @@ public:
     CacheManager(const CacheManager&) = delete;
     CacheManager& operator=(const CacheManager&) = delete;
 
-    // Singleflight lookup/creation for GET requests.
+    // lookup/creation for GET requests.
     LookupResult acquireOrCreate(const std::string& url);
 
     // Removes an entry from active lookup map (e.g., on upstream error or > max_size).
@@ -889,29 +921,29 @@ public:
 
     size_t usedBytes() const noexcept { return used_bytes_.load(std::memory_order_acquire); }
     size_t allocatedCapacity() const noexcept { return allocated_capacity_.load(std::memory_order_acquire); }
-    size_t maxSize() const noexcept { return max_size_; }
+    size_t maxSize() const noexcept { return cache_max_size_; }
 
 private:
     struct MapNode {
-        std::shared_ptr<CacheEntry> entry;
+        std::shared_ptr<CacheEntry> cache_data;
         std::list<std::string>::iterator lru_it;
     };
+    mutable std::mutex mutex_;
+    std::unordered_map<std::string, MapNode> cache_entries_; // Ключ кэша - нормализованный URL (http://<host>[:<port>]<path>[?<query>])
+    std::list<std::string> lru_list_; // Front = most recently used, Back = least recently used
 
     void onEntryBytesDelta(ssize_t delta);
 
-    const size_t initial_size_;
-    const size_t max_size_;
+    const size_t initial_cache_size_;
+    const size_t cache_max_size_;
     const std::chrono::seconds ttl_;
 
     std::atomic<size_t> allocated_capacity_;
     std::atomic<size_t> used_bytes_{0};
 
-    mutable std::mutex mutex_;
-    std::unordered_map<std::string, MapNode> entries_;
-    std::list<std::string> lru_list_; // Front = most recently used, Back = least recently used
 
     mutable std::mutex gc_mutex_;
-    std::condition_variable gc_cv_;
+    std::condition_variable gc_condition_variable_;
     bool gc_wakeup_flag_ = false;
 };
 
@@ -1071,12 +1103,11 @@ namespace proxy::core {
 #include <string>
 
 namespace proxy::core {
-
     struct Config {
         uint16_t port = 8080;
         size_t max_client_threads = 4;
-        size_t cache_initial_size = 1024 * 1024;       // 1 MiB
-        size_t cache_max_size = 10 * 1024 * 1024;      // 10 MiB
+        size_t cache_initial_size = 1024 * 1024; // 1 MB
+        size_t cache_max_size = 10 * 1024 * 1024; // 10 MB
         uint32_t cache_ttl_seconds = 5;
         int listen_backlog = 128;
         size_t max_active_sessions = 1024;
@@ -1085,7 +1116,6 @@ namespace proxy::core {
         static void printHelp(const char* program_name);
         static size_t parseSizeWithSuffix(const std::string& value);
     };
-
 }
 // ==================== ./core/Logger.cpp ====================
 
@@ -1236,7 +1266,7 @@ namespace proxy::core {
 namespace proxy::core {
     ProxyServer::ProxyServer(const Config& config)
         : config_(config),
-          listener_(net::Socket::createTcpListener(config_.port, config_.listen_backlog)),
+          listener_socket_(net::Socket::createTcpListener(config_.port, config_.listen_backlog)),
           cache_manager_(config_.cache_initial_size,
                          config_.cache_max_size,
                          std::chrono::seconds(config_.cache_ttl_seconds)),
@@ -1259,14 +1289,14 @@ namespace proxy::core {
             upstream_loop_.run();
         });
 
-        worker_loops_.reserve(config_.max_client_threads);
-        worker_threads_.reserve(config_.max_client_threads);
+        client_worker_loops_.reserve(config_.max_client_threads);
+        client_worker_threads_.reserve(config_.max_client_threads);
 
         for (size_t i = 0; i < config_.max_client_threads; ++i) {
             auto loop = std::make_unique<net::EventLoop>();
             net::EventLoop* loop_ptr = loop.get();
-            worker_loops_.push_back(std::move(loop));
-            worker_threads_.emplace_back([loop_ptr]() {
+            client_worker_loops_.push_back(std::move(loop));
+            client_worker_threads_.emplace_back([loop_ptr]() {
                 loop_ptr->run();
             });
         }
@@ -1277,33 +1307,32 @@ namespace proxy::core {
     }
 
     void ProxyServer::run() {
-        auto& log = Logger::instance();
-        log.notice("Caching HTTP proxy listening on port " + std::to_string(config_.port) +
+        Logger::instance().notice("Caching HTTP proxy listening on port " + std::to_string(config_.port) +
                    " (client_threads=" + std::to_string(config_.max_client_threads) +
                    ", cache_init=" + std::to_string(config_.cache_initial_size) +
                    ", cache_max=" + std::to_string(config_.cache_max_size) +
                    ", ttl=" + std::to_string(config_.cache_ttl_seconds) + "s)",
-                   listener_.fd());
+                   listener_socket_.fd());
 
-        acceptor_loop_.addFd(listener_.fd(), POLLIN, [this](short returned_events) {
+        acceptor_event_loop_.addFd(listener_socket_.fd(), POLLIN, [this](short returned_events) {
             if (returned_events & POLLIN) {
                 handleAccept();
             }
         });
 
-        acceptor_loop_.addFd(signal_handler_.fd(), POLLIN, [this](short returned_events) {
+        acceptor_event_loop_.addFd(signal_handler_.fd(), POLLIN, [this](short returned_events) {
             if (returned_events & POLLIN) {
                 int sig = signal_handler_.readSignal();
                 if (sig == SIGINT || sig == SIGTERM) {
                     Logger::instance().notice(
                         std::string("Received shutdown signal (") +
                         (sig == SIGINT ? "SIGINT" : "SIGTERM") + ")");
-                    acceptor_loop_.stop();
+                    acceptor_event_loop_.stop();
                 }
             }
         });
 
-        acceptor_loop_.run();
+        acceptor_event_loop_.run();
         gracefulShutdown();
     }
 
@@ -1311,24 +1340,25 @@ namespace proxy::core {
         Logger::instance().warn(
             "Active session limit reached (" + std::to_string(config_.max_active_sessions) +
             "), rejecting client " + client_addr + " with 503 Service Unavailable",
-            client_sock.fd());
+            client_sock.fd()
+        );
 
-        const std::string resp = http::HttpBuilder::serviceUnavailable(
+        const std::string response = http::HttpBuilder::serviceUnavailable(
             "Maximum concurrent session limit reached. Please retry later.");
-        ssize_t sent = ::send(client_sock.fd(), resp.data(), resp.size(), MSG_NOSIGNAL);
+        const ssize_t sent = ::send(client_sock.fd(), response.data(), response.size(), MSG_NOSIGNAL);
         (void) sent;
         client_sock.close();
     }
 
     void ProxyServer::registerSession(size_t worker_idx, const std::shared_ptr<net::ClientSession>& session) {
-        std::lock_guard<std::mutex> lock(sessions_mutex_);
+        std::lock_guard lock(sessions_mutex_);
         worker_sessions_[worker_idx].insert(session);
     }
 
     void ProxyServer::unregisterSession(size_t worker_idx, const std::shared_ptr<net::ClientSession>& session) {
         bool all_drained = false;
         {
-            std::lock_guard<std::mutex> lock(sessions_mutex_);
+            std::lock_guard lock(sessions_mutex_);
             if (session) {
                 worker_sessions_[worker_idx].erase(session);
             }
@@ -1342,7 +1372,7 @@ namespace proxy::core {
     }
 
     void ProxyServer::registerUpstream(const std::shared_ptr<net::UpstreamSession>& upstream) {
-        std::lock_guard<std::mutex> lock(upstream_sessions_mutex_);
+        std::lock_guard lock(upstream_sessions_mutex_);
         std::erase_if(active_upstreams_,
                       [](const auto& weak_up) { return weak_up.expired(); });
         active_upstreams_.push_back(upstream);
@@ -1351,27 +1381,27 @@ namespace proxy::core {
     void ProxyServer::handleAccept() {
         while (!shutting_down_.load(std::memory_order_acquire)) {
             std::string client_addr;
-            std::optional<net::Socket> client_opt;
+            std::optional<net::Socket> client_socket_opt;
             try {
-                client_opt = listener_.acceptClient(&client_addr);
+                client_socket_opt = listener_socket_.acceptClient(&client_addr);
             } catch (const std::exception& ex) {
-                Logger::instance().error(std::string("acceptClient failed: ") + ex.what(), listener_.fd());
+                Logger::instance().error(std::string("acceptClient failed: ") + ex.what(), listener_socket_.fd());
                 break;
             }
 
-            if (!client_opt.has_value()) {
+            if (!client_socket_opt.has_value()) {
                 break;
             }
 
-            net::Socket client_sock = std::move(*client_opt);
+            net::Socket client_sock = std::move(*client_socket_opt);
 
             if (active_sessions_count_.load(std::memory_order_acquire) >= config_.max_active_sessions) {
                 rejectWith503(std::move(client_sock), client_addr);
                 continue;
             }
 
-            const size_t worker_idx = next_worker_.fetch_add(1, std::memory_order_relaxed) % worker_loops_.size();
-            net::EventLoop& target_loop = *worker_loops_[worker_idx];
+            const size_t worker_idx = next_worker_.fetch_add(1, std::memory_order_relaxed) % client_worker_loops_.size();
+            net::EventLoop& target_loop = *client_worker_loops_[worker_idx];
 
             active_sessions_count_.fetch_add(1, std::memory_order_acq_rel);
 
@@ -1414,15 +1444,15 @@ namespace proxy::core {
         auto& log = Logger::instance();
 
         // 1. Stop accepting new connections
-        if (listener_.valid()) {
-            acceptor_loop_.removeFd(listener_.fd());
-            listener_.close();
+        if (listener_socket_.valid()) {
+            acceptor_event_loop_.removeFd(listener_socket_.fd());
+            listener_socket_.close();
         }
-        acceptor_loop_.removeFd(signal_handler_.fd());
+        acceptor_event_loop_.removeFd(signal_handler_.fd());
 
         // 2. Force-close all active client sessions
-        for (size_t i = 0; i < worker_loops_.size(); ++i) {
-            worker_loops_[i]->post([this, i]() {
+        for (size_t i = 0; i < client_worker_loops_.size(); ++i) {
+            client_worker_loops_[i]->post([this, i]() {
                 std::vector<std::shared_ptr<net::ClientSession> > snapshot;
                 {
                     std::lock_guard<std::mutex> lock(sessions_mutex_);
@@ -1463,10 +1493,10 @@ namespace proxy::core {
         }
 
         // 5. Stop and join all client worker loops
-        for (auto& loop: worker_loops_) {
+        for (auto& loop: client_worker_loops_) {
             loop->stop();
         }
-        for (auto& t: worker_threads_) {
+        for (auto& t: client_worker_threads_) {
             if (t.joinable()) {
                 t.join();
             }
@@ -1527,8 +1557,8 @@ namespace proxy::core {
 
         Config config_;
         SignalHandler signal_handler_;
-        net::EventLoop acceptor_loop_;
-        net::Socket listener_;
+        net::EventLoop acceptor_event_loop_;
+        net::Socket listener_socket_;
 
         cache::CacheManager cache_manager_;
         cache::CacheGCWorker cache_gc_worker_;
@@ -1536,8 +1566,8 @@ namespace proxy::core {
         net::EventLoop upstream_loop_;
         std::thread upstream_thread_;
 
-        std::vector<std::unique_ptr<net::EventLoop> > worker_loops_;
-        std::vector<std::thread> worker_threads_;
+        std::vector<std::unique_ptr<net::EventLoop> > client_worker_loops_;
+        std::vector<std::thread> client_worker_threads_;
 
         std::atomic<size_t> next_worker_{0};
         std::atomic<size_t> active_sessions_count_{0};
@@ -1588,9 +1618,8 @@ namespace proxy::core {
         }
 
         sigset_t mask = createTerminationMask();
-        int rc = pthread_sigmask(SIG_BLOCK, &mask, nullptr);
-        if (rc != 0) {
-            throw std::system_error(rc, std::generic_category(), "pthread_sigmask");
+        if (const int code = pthread_sigmask(SIG_BLOCK, &mask, nullptr); code != 0) {
+            throw std::system_error(code, std::generic_category(), "pthread_sigmask");
         }
     }
 
@@ -1610,7 +1639,7 @@ namespace proxy::core {
     }
 
     int SignalHandler::readSignal() {
-        signalfd_siginfo info{};
+        signalfd_siginfo info{ };
         ssize_t n = ::read(sfd_, &info, sizeof(info));
         if (n < 0) {
             if (errno == EAGAIN || errno == EWOULDBLOCK) {
@@ -2154,7 +2183,7 @@ namespace proxy::http {
         ParseResult feed(const char* data, size_t len);
 
         bool isComplete() const noexcept { return complete_; }
-        const HttpRequest& request() const noexcept { return request_; }
+        const HttpRequest& get_request() const noexcept { return request_; }
 
         std::string serializeForUpstream() const;
 
@@ -2283,15 +2312,15 @@ int main(int argc, char* argv[]) {
 #include <sys/socket.h>
 
 namespace proxy::net {
-    ClientSession::ClientSession(EventLoop &client_loop,
-                                 EventLoop &upstream_loop,
-                                 DnsResolver &dns_resolver,
-                                 cache::CacheManager &cache_manager,
+    ClientSession::ClientSession(EventLoop& client_loop,
+                                 EventLoop& upstream_loop,
+                                 DnsResolver& dns_resolver,
+                                 cache::CacheManager& cache_manager,
                                  Socket client_sock,
                                  std::string client_addr,
                                  std::function<void()> on_closed,
                                  UpstreamCreatedCallback on_upstream_created)
-        : loop_(client_loop),
+        : client_loop_(client_loop),
           upstream_loop_(upstream_loop),
           dns_resolver_(dns_resolver),
           cache_manager_(cache_manager),
@@ -2314,8 +2343,8 @@ namespace proxy::net {
 
         core::Logger::instance().debug("Client session started from " + client_addr_, client_sock_.fd());
 
-        std::weak_ptr<ClientSession> weak_self = shared_from_this();
-        loop_.addFd(client_sock_.fd(), POLLIN, [weak_self](short revents) {
+        std::weak_ptr weak_self = shared_from_this();
+        client_loop_.addFd(client_sock_.fd(), POLLIN, [weak_self](short revents) {
             if (auto self = weak_self.lock()) {
                 self->handleClientEvent(revents);
             }
@@ -2328,9 +2357,9 @@ namespace proxy::net {
 
     void ClientSession::detachFromCache() {
         if (cache_entry_) {
-            if (cache_sub_id_ != 0) {
-                cache_entry_->unsubscribe(cache_sub_id_);
-                cache_sub_id_ = 0;
+            if (cache_subscriber_id_ != 0) {
+                cache_entry_->unsubscribe(cache_subscriber_id_);
+                cache_subscriber_id_ = 0;
             }
             cache_entry_->releaseReader();
             cache_entry_.reset();
@@ -2349,8 +2378,8 @@ namespace proxy::net {
         if (client_sock_.valid()) {
             core::Logger::instance().debug("Closing client session",
                                            client_sock_.fd(),
-                                           request_parser_.request().canonical_url);
-            loop_.removeFd(client_sock_.fd());
+                                           http_request_parser_.get_request().canonical_url);
+            client_loop_.removeFd(client_sock_.fd());
             client_sock_.close();
         }
 
@@ -2361,13 +2390,13 @@ namespace proxy::net {
         }
     }
 
-    void ClientSession::sendErrorAndClose(int status_code, const std::string &details) {
+    void ClientSession::sendErrorAndClose(int status_code, const std::string& details) {
         if (state_ == State::Closed) {
             return;
         }
 
         const int fd = client_sock_.valid() ? client_sock_.fd() : -1;
-        const std::string &url = request_parser_.request().canonical_url;
+        const std::string& url = http_request_parser_.get_request().canonical_url;
 
         if (status_code >= 500) {
             core::Logger::instance().error("Responding " + std::to_string(status_code) + ": " + details, fd, url);
@@ -2388,7 +2417,7 @@ namespace proxy::net {
         updateClientPollEvents();
     }
 
-    void ClientSession::enqueueClientOutput(std::vector<uint8_t> &&data) {
+    void ClientSession::enqueueClientOutput(std::vector<uint8_t>&& data) {
         if (data.empty() || state_ == State::Closed) {
             return;
         }
@@ -2410,7 +2439,7 @@ namespace proxy::net {
         if (!out_queue_.empty()) {
             events |= POLLOUT;
         }
-        loop_.updateFd(client_sock_.fd(), events);
+        client_loop_.updateFd(client_sock_.fd(), events);
     }
 
     void ClientSession::handleClientEvent(short revents) {
@@ -2440,7 +2469,7 @@ namespace proxy::net {
         while (state_ == State::ReadingRequestHeaders) {
             const ssize_t n = ::recv(client_sock_.fd(), buf, sizeof(buf), 0);
             if (n > 0) {
-                const http::ParseResult res = request_parser_.feed(
+                const http::ParseResult res = http_request_parser_.feed(
                     reinterpret_cast<const char *>(buf), static_cast<size_t>(n));
 
                 if (res == http::ParseResult::Incomplete) {
@@ -2470,82 +2499,83 @@ namespace proxy::net {
     }
 
     void ClientSession::startCachedGet() {
-        state_ = State::StreamingResponse;
+        state_ = State::WritingResponse;
         updateClientPollEvents();
 
         try {
-            const auto &req = request_parser_.request();
-            auto lookup = cache_manager_.acquireOrCreate(req.canonical_url);
-            cache_entry_ = std::move(lookup.entry);
+            const auto& req = http_request_parser_.get_request();
+            auto lookup_result = cache_manager_.acquireOrCreate(req.canonical_url);
+            cache_entry_ = std::move(lookup_result.cache_data);
 
-            std::weak_ptr<ClientSession> weak_self = shared_from_this();
-            cache_sub_id_ = cache_entry_->subscribe(&loop_, [weak_self]() {
+            std::weak_ptr weak_self = shared_from_this();
+            cache_subscriber_id_ = cache_entry_->subscribe(&client_loop_, [weak_self]() {
                 if (auto self = weak_self.lock()) {
                     self->onCacheUpdated();
                 }
             });
 
-            if (lookup.is_leader) {
-                std::string serialized_req = request_parser_.serializeForUpstream();
+            if (lookup_result.is_leader) {
+                std::string serialized_req = http_request_parser_.serializeForUpstream();
                 auto entry_ptr = cache_entry_;
                 http::HttpRequest req_copy = req;
                 auto on_created = on_upstream_created_;
-                EventLoop *up_loop_ptr = &upstream_loop_;
-                DnsResolver *dns_ptr = &dns_resolver_;
+                EventLoop* up_loop_ptr = &upstream_loop_;
+                DnsResolver* dns_ptr = &dns_resolver_;
 
                 upstream_loop_.post([up_loop_ptr,
                         dns_ptr,
                         entry_ptr,
                         req_copy = std::move(req_copy),
                         serialized_req = std::move(serialized_req),
-                        on_created = std::move(on_created)]() mutable {
-                        UpstreamSession::Callbacks cbs;
-                        cbs.on_headers = [entry_ptr](const http::HttpResponseHead &head, const std::string &hdrs) {
-                            entry_ptr->onUpstreamHeaders(head, hdrs);
-                        };
-                        cbs.on_body_chunk = [entry_ptr](std::vector<uint8_t> &&chunk) {
-                            entry_ptr->appendBodyChunk(std::move(chunk));
-                        };
-                        cbs.on_complete = [entry_ptr]() {
-                            entry_ptr->markComplete();
-                        };
-                        cbs.on_error = [entry_ptr](int code, const std::string &reason) {
-                            entry_ptr->markError(code, reason);
-                        };
+                        on_created = std::move(on_created)
+                        ]() mutable {
+                            UpstreamSession::Callbacks callbacks;
+                            callbacks.on_headers = [entry_ptr](const http::HttpResponseHead& head, const std::string& hdrs) {
+                                entry_ptr->onUpstreamHeaders(head, hdrs);
+                            };
+                            callbacks.on_body_chunk = [entry_ptr](std::vector<uint8_t>&& chunk) {
+                                entry_ptr->appendBodyChunk(std::move(chunk));
+                            };
+                            callbacks.on_complete = [entry_ptr]() {
+                                entry_ptr->markComplete();
+                            };
+                            callbacks.on_error = [entry_ptr](int code, const std::string& reason) {
+                                entry_ptr->markError(code, reason);
+                            };
 
-                        auto upstream = std::make_shared<UpstreamSession>(
-                            *up_loop_ptr,
-                            *dns_ptr,
-                            std::move(req_copy),
-                            std::move(serialized_req),
-                            std::move(cbs));
+                            auto upstream = std::make_shared<UpstreamSession>(
+                                *up_loop_ptr,
+                                *dns_ptr,
+                                std::move(req_copy),
+                                std::move(serialized_req),
+                                std::move(callbacks));
 
-                        if (on_created) {
-                            on_created(upstream);
-                        }
+                            if (on_created) {
+                                on_created(upstream);
+                            }
 
-                        std::weak_ptr<UpstreamSession> weak_up = upstream;
-                        entry_ptr->setUpstreamPauseCallback([weak_up, up_loop_ptr](bool paused) {
-                            up_loop_ptr->post([weak_up, paused]() {
-                                if (auto up = weak_up.lock()) {
-                                    up->setReadPaused(paused);
-                                }
+                            std::weak_ptr<UpstreamSession> session_ptr = upstream;
+                            entry_ptr->setUpstreamPauseCallback([session_ptr, up_loop_ptr](bool paused) {
+                                up_loop_ptr->post([session_ptr, paused]() {
+                                    if (auto up = session_ptr.lock()) {
+                                        up->setReadPaused(paused);
+                                    }
+                                });
                             });
-                        });
-                        entry_ptr->setUpstreamCancelCallback([weak_up, up_loop_ptr]() {
-                            up_loop_ptr->post([weak_up]() {
-                                if (auto up = weak_up.lock()) {
-                                    up->cancel();
-                                }
+                            entry_ptr->setUpstreamCancelCallback([session_ptr, up_loop_ptr]() {
+                                up_loop_ptr->post([session_ptr]() {
+                                    if (auto up = session_ptr.lock()) {
+                                        up->cancel();
+                                    }
+                                });
                             });
-                        });
 
-                        upstream->start();
+                            upstream->start();
                     });
             }
 
             onCacheUpdated();
-        } catch (const std::exception &ex) {
+        } catch (const std::exception& ex) {
             sendErrorAndClose(500, std::string("Internal server error: ") + ex.what());
         }
     }
@@ -2593,7 +2623,7 @@ namespace proxy::net {
         }
 
         const bool paused = (queued_out_bytes_ >= kHighWatermarkBytes);
-        cache_entry_->updateSubscriberOffset(cache_sub_id_, cache_read_offset_, paused);
+        cache_entry_->updateSubscriberOffset(cache_subscriber_id_, cache_read_offset_, paused);
 
         if (cache_eof_reached_) {
             detachFromCache();
@@ -2607,8 +2637,8 @@ namespace proxy::net {
 
     void ClientSession::handleClientWrite() {
         while (!out_queue_.empty()) {
-            const auto &front = out_queue_.front();
-            const uint8_t *ptr = front.data() + front_out_offset_;
+            const auto& front = out_queue_.front();
+            const uint8_t* ptr = front.data() + front_out_offset_;
             const size_t rem = front.size() - front_out_offset_;
 
             ssize_t n = ::send(client_sock_.fd(), ptr, rem, MSG_NOSIGNAL);
@@ -2622,7 +2652,7 @@ namespace proxy::net {
                 core::Logger::instance().debug(
                     std::string("Client disconnected during write: ") + std::strerror(errno),
                     client_sock_.fd(),
-                    request_parser_.request().canonical_url);
+                    http_request_parser_.get_request().canonical_url);
                 closeSession();
                 return;
             }
@@ -2683,12 +2713,12 @@ namespace proxy::net {
         static constexpr size_t kHighWatermarkBytes = 256 * 1024;
         static constexpr size_t kLowWatermarkBytes = 64 * 1024;
 
-        using UpstreamCreatedCallback = std::function<void(const std::shared_ptr<UpstreamSession> &)>;
+        using UpstreamCreatedCallback = std::function<void(const std::shared_ptr<UpstreamSession>&)>;
 
-        ClientSession(EventLoop &client_loop,
-                      EventLoop &upstream_loop,
-                      DnsResolver &dns_resolver,
-                      cache::CacheManager &cache_manager,
+        ClientSession(EventLoop& client_loop,
+                      EventLoop& upstream_loop,
+                      DnsResolver& dns_resolver,
+                      cache::CacheManager& cache_manager,
                       Socket client_sock,
                       std::string client_addr,
                       std::function<void()> on_closed,
@@ -2696,9 +2726,9 @@ namespace proxy::net {
 
         ~ClientSession();
 
-        ClientSession(const ClientSession &) = delete;
+        ClientSession(const ClientSession&) = delete;
 
-        ClientSession &operator=(const ClientSession &) = delete;
+        ClientSession& operator=(const ClientSession&) = delete;
 
         void start();
 
@@ -2707,7 +2737,7 @@ namespace proxy::net {
     private:
         enum class State {
             ReadingRequestHeaders,
-            StreamingResponse,
+            WritingResponse,
             SendingError,
             Closed
         };
@@ -2724,18 +2754,18 @@ namespace proxy::net {
 
         void detachFromCache();
 
-        void enqueueClientOutput(std::vector<uint8_t> &&data);
+        void enqueueClientOutput(std::vector<uint8_t>&& data);
 
-        void sendErrorAndClose(int status_code, const std::string &details);
+        void sendErrorAndClose(int status_code, const std::string& details);
 
         void updateClientPollEvents();
 
         void closeSession();
 
-        EventLoop &loop_;
-        EventLoop &upstream_loop_;
-        DnsResolver &dns_resolver_;
-        cache::CacheManager &cache_manager_;
+        EventLoop& client_loop_;
+        EventLoop& upstream_loop_;
+        DnsResolver& dns_resolver_;
+        cache::CacheManager& cache_manager_;
 
         Socket client_sock_;
         std::string client_addr_;
@@ -2743,11 +2773,11 @@ namespace proxy::net {
         UpstreamCreatedCallback on_upstream_created_;
 
         State state_ = State::ReadingRequestHeaders;
-        http::HttpRequestParser request_parser_;
+        http::HttpRequestParser http_request_parser_;
 
         // Cached GET mode state
         std::shared_ptr<cache::CacheEntry> cache_entry_;
-        uint64_t cache_sub_id_ = 0;
+        uint64_t cache_subscriber_id_ = 0;
         size_t cache_read_offset_ = 0;
         bool cache_eof_reached_ = false;
 
@@ -2782,14 +2812,14 @@ namespace proxy::net {
 
     void DnsResolver::stop() {
         {
-            std::lock_guard<std::mutex> lock(mutex_);
+            std::lock_guard lock(mutex_);
             if (stopping_) {
                 return;
             }
             stopping_ = true;
         }
         cv_.notify_all();
-        for (auto &t: workers_) {
+        for (auto& t: workers_) {
             if (t.joinable()) {
                 t.join();
             }
@@ -2799,7 +2829,7 @@ namespace proxy::net {
 
     void DnsResolver::resolveAsync(std::string host,
                                    uint16_t port,
-                                   EventLoop &target_loop,
+                                   EventLoop& target_loop,
                                    ResolveCallback callback) {
         bool is_stopping = false;
         {
@@ -2807,16 +2837,21 @@ namespace proxy::net {
             if (stopping_) {
                 is_stopping = true;
             } else {
-                queue_.push(Task{std::move(host), port, &target_loop, std::move(callback)});
+                queue_.push(Task {
+                    .host = std::move(host),
+                    .port = port,
+                    .target_event_loop = &target_loop,
+                    .callback = std::move(callback)
+                });
             }
         }
 
         if (is_stopping) {
             if (callback) {
-                DnsResult aborted;
-                aborted.success = false;
-                aborted.error_message = "DNS resolver is shutting down";
-                target_loop.post([cb = std::move(callback), res = std::move(aborted)]() mutable {
+                DnsResult dns_result;
+                dns_result.success = false;
+                dns_result.error_message = "DNS resolver is shutting down";
+                target_loop.post([cb = std::move(callback), res = std::move(dns_result)]() mutable {
                     cb(std::move(res));
                 });
             }
@@ -2840,22 +2875,22 @@ namespace proxy::net {
             }
 
             DnsResult res = resolve(task.host, task.port);
-            if (task.target_loop && task.callback) {
-                task.target_loop->post([cb = std::move(task.callback), r = std::move(res)]() mutable {
+            if (task.target_event_loop && task.callback) {
+                task.target_event_loop->post([cb = std::move(task.callback), r = std::move(res)]() mutable {
                     cb(std::move(r));
                 });
             }
         }
     }
 
-    void DnsResolver::sortIpv4First(std::vector<ResolvedEndpoint> &endpoints) {
+    void DnsResolver::sortIpv4First(std::vector<ResolvedEndpoint>& endpoints) {
         std::stable_sort(endpoints.begin(), endpoints.end(),
-                         [](const ResolvedEndpoint &a, const ResolvedEndpoint &b) {
+                         [](const ResolvedEndpoint& a, const ResolvedEndpoint& b) {
                              return (a.family == AF_INET) && (b.family != AF_INET);
                          });
     }
 
-    DnsResult DnsResolver::resolve(const std::string &host, uint16_t port) {
+    DnsResult DnsResolver::resolve(const std::string& host, uint16_t port) {
         DnsResult result;
 
         addrinfo addr_info{};
@@ -2864,7 +2899,7 @@ namespace proxy::net {
         addr_info.ai_protocol = IPPROTO_TCP;
 
         const std::string port_str = std::to_string(port);
-        addrinfo *raw_list = nullptr;
+        addrinfo* raw_list = nullptr;
 
         int rc = ::getaddrinfo(host.c_str(), port_str.c_str(), &addr_info, &raw_list);
         if (rc != 0) {
@@ -2873,7 +2908,7 @@ namespace proxy::net {
             return result;
         }
 
-        for (addrinfo *rp = raw_list; rp != nullptr; rp = rp->ai_next) {
+        for (addrinfo* rp = raw_list; rp != nullptr; rp = rp->ai_next) {
             if (rp->ai_addr == nullptr || rp->ai_addrlen > sizeof(sockaddr_storage)) {
                 continue;
             }
@@ -2958,7 +2993,7 @@ namespace proxy::net {
         struct Task {
             std::string host;
             uint16_t port = 80;
-            EventLoop *target_loop = nullptr;
+            EventLoop *target_event_loop = nullptr;
             ResolveCallback callback;
         };
 
@@ -3333,21 +3368,21 @@ Socket Socket::createTcpListener(uint16_t port, int backlog) {
     Socket sock = createNonBlockingTcp(AF_INET);
 
     int opt = 1;
-    if (::setsockopt(sock.fd(), SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt)) < 0) {
-        throw std::system_error(errno, std::generic_category(), "setsockopt(SO_REUSEADDR)");
+    if (const int code = ::setsockopt(sock.fd(), SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt)) < 0) {
+        throw std::system_error(code, std::generic_category(), "setsockopt(SO_REUSEADDR)");
     }
 
-    sockaddr_in addr{};
+    sockaddr_in addr{ };
     addr.sin_family = AF_INET;
     addr.sin_addr.s_addr = htonl(INADDR_ANY);
     addr.sin_port = htons(port);
 
-    if (::bind(sock.fd(), reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) < 0) {
-        throw std::system_error(errno, std::generic_category(), "bind");
+    if (const int code = ::bind(sock.fd(), reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) < 0) {
+        throw std::system_error(code, std::generic_category(), "bind");
     }
 
-    if (::listen(sock.fd(), backlog) < 0) {
-        throw std::system_error(errno, std::generic_category(), "listen");
+    if (const int code = ::listen(sock.fd(), backlog) < 0) {
+        throw std::system_error(code, std::generic_category(), "listen");
     }
 
     return sock;
@@ -3445,351 +3480,353 @@ namespace proxy::net {
 #include <utility>
 
 namespace proxy::net {
-
-UpstreamSession::UpstreamSession(EventLoop& loop,
-                                 DnsResolver& dns_resolver,
-                                 http::HttpRequest request,
-                                 std::string serialized_request,
-                                 Callbacks callbacks)
-    : loop_(loop),
-      dns_resolver_(dns_resolver),
-      request_(std::move(request)),
-      callbacks_(std::move(callbacks)),
-      write_buffer_(std::move(serialized_request)),
-      last_activity_(EventLoop::Clock::now()) {}
-
-UpstreamSession::~UpstreamSession() {
-    cleanupSocket();
-}
-
-void UpstreamSession::start() {
-    if (state_ != State::Init) {
-        return;
+    UpstreamSession::UpstreamSession(EventLoop& loop,
+                                     DnsResolver& dns_resolver,
+                                     http::HttpRequest request,
+                                     std::string serialized_request,
+                                     Callbacks callbacks)
+        : event_loop_(loop),
+          dns_resolver_(dns_resolver),
+          request_(std::move(request)),
+          callbacks_(std::move(callbacks)),
+          write_buffer_(std::move(serialized_request)),
+          last_activity_(EventLoop::Clock::now()) {
     }
 
-    self_keepalive_ = shared_from_this();
-    state_ = State::ResolvingDns;
-    touchActivity();
-    scheduleWatchdog();
-
-    std::weak_ptr<UpstreamSession> weak_self = shared_from_this();
-    dns_resolver_.resolveAsync(request_.host, request_.port, loop_, [weak_self](DnsResult dns) {
-        if (auto self = weak_self.lock()) {
-            self->onDnsResolved(std::move(dns));
-        }
-    });
-}
-
-void UpstreamSession::onDnsResolved(DnsResult dns) {
-    if (state_ != State::ResolvingDns) {
-        return;
+    UpstreamSession::~UpstreamSession() {
+        cleanupSocket();
     }
 
-    if (!dns.success) {
-        fail(502, dns.error_message);
-        return;
-    }
-
-    endpoints_ = std::move(dns.endpoints);
-    next_endpoint_idx_ = 0;
-    state_ = State::Connecting;
-    touchActivity();
-    tryConnectNextEndpoint();
-}
-
-void UpstreamSession::cancel() {
-    if (state_ == State::Finished) {
-        return;
-    }
-    state_ = State::Finished;
-    cleanupSocket();
-    callbacks_ = Callbacks{};
-    self_keepalive_.reset();
-}
-
-void UpstreamSession::setReadPaused(bool paused) {
-    if (read_paused_ == paused) {
-        return;
-    }
-    read_paused_ = paused;
-    if (state_ == State::ActiveIo && sock_.valid()) {
-        updateSocketEvents();
-    }
-}
-
-void UpstreamSession::tryConnectNextEndpoint() {
-    while (next_endpoint_idx_ < endpoints_.size()) {
-        const ResolvedEndpoint& ep = endpoints_[next_endpoint_idx_++];
-        try {
-            Socket sock = Socket::createNonBlockingTcp(ep.family);
-            const int rc = ::connect(
-                sock.fd(),
-                reinterpret_cast<const sockaddr*>(&ep.addr),
-                ep.addrlen);
-
-            if (rc < 0 && errno != EINPROGRESS && errno != EINTR) {
-                continue;
-            }
-
-            sock_ = std::move(sock);
-            std::weak_ptr<UpstreamSession> weak_self = shared_from_this();
-            loop_.addFd(sock_.fd(), POLLOUT, [weak_self](short revents) {
-                if (auto self = weak_self.lock()) {
-                    self->handleSocketEvent(revents);
-                }
-            });
-
-            if (rc == 0) {
-                onConnected();
-            }
+    void UpstreamSession::start() {
+        if (state_ != State::Init) {
             return;
-        } catch (const std::exception&) {
-            // Try next resolved address
         }
-    }
 
-    fail(502, "Failed to connect to upstream " + request_.host_header);
-}
+        self_keepalive_ = shared_from_this();
+        state_ = State::ResolvingDns;
+        resetLastActivity();
+        addScheduleWatchdogTimer();
 
-void UpstreamSession::onConnected() {
-    state_ = State::ActiveIo;
-    touchActivity();
-    updateSocketEvents();
-}
-
-void UpstreamSession::handleSocketEvent(short revents) {
-    if (state_ == State::Finished) {
-        return;
-    }
-
-    if (state_ == State::Connecting) {
-        if (revents & (POLLOUT | POLLERR | POLLHUP)) {
-            if (sock_.getPendingError() == 0) {
-                onConnected();
-            } else {
-                cleanupSocket();
-                tryConnectNextEndpoint();
+        std::weak_ptr weak_self = shared_from_this();
+        dns_resolver_.resolveAsync(request_.host, request_.port, event_loop_, [weak_self](DnsResult dns) {
+            if (auto self = weak_self.lock()) {
+                self->onDnsResolved(std::move(dns));
             }
-        }
-        return;
+        });
     }
 
-    if (state_ == State::ActiveIo) {
-        if ((revents & POLLOUT) && write_offset_ < write_buffer_.size()) {
-            handleWrite();
+    void UpstreamSession::onDnsResolved(DnsResult dns) {
+        if (state_ != State::ResolvingDns) {
+            return;
         }
+
+        if (!dns.success) {
+            fail(502, dns.error_message);
+            return;
+        }
+
+        endpoints_ = std::move(dns.endpoints);
+        next_endpoint_idx_ = 0;
+        state_ = State::Connecting;
+        resetLastActivity();
+        tryConnectNextEndpoint();
+    }
+
+    void UpstreamSession::cancel() {
         if (state_ == State::Finished) {
             return;
         }
-        if (revents & (POLLIN | POLLHUP | POLLERR)) {
-            handleRead();
-        }
+        state_ = State::Finished;
+        cleanupSocket();
+        callbacks_ = Callbacks{};
+        self_keepalive_.reset();
     }
-}
 
-void UpstreamSession::handleWrite() {
-    while (write_offset_ < write_buffer_.size()) {
-        const ssize_t sent = ::send(
-            sock_.fd(),
-            write_buffer_.data() + write_offset_,
-            write_buffer_.size() - write_offset_,
-            MSG_NOSIGNAL);
-
-        if (sent > 0) {
-            write_offset_ += static_cast<size_t>(sent);
-            touchActivity();
-        } else if (sent < 0) {
-            if (errno == EINTR) {
-                continue;
-            }
-            if (errno == EAGAIN || errno == EWOULDBLOCK) {
-                break;
-            }
-            fail(502, "Upstream send error: " + std::string(std::strerror(errno)));
+    void UpstreamSession::setReadPaused(bool paused) {
+        if (read_paused_ == paused) {
             return;
         }
+        read_paused_ = paused;
+        if (state_ == State::ActiveIo && socket_.valid()) {
+            updateSocketEvents();
+        }
     }
 
-    if (write_offset_ >= write_buffer_.size()) {
-        write_buffer_.clear();
-        write_buffer_.shrink_to_fit();
-        updateSocketEvents();
-    }
-}
+    void UpstreamSession::tryConnectNextEndpoint() {
+        while (next_endpoint_idx_ < endpoints_.size()) {
+            const ResolvedEndpoint& endpoint = endpoints_[next_endpoint_idx_++];
+            try {
+                Socket sock = Socket::createNonBlockingTcp(endpoint.family);
+                const int code = ::connect(
+                    sock.fd(),
+                    reinterpret_cast<const sockaddr *>(&endpoint.addr),
+                    endpoint.addrlen
+                );
 
-void UpstreamSession::handleRead() {
-    char buf[65536];
-
-    while (!read_paused_ && state_ == State::ActiveIo) {
-        const ssize_t n = ::recv(sock_.fd(), buf, sizeof(buf), 0);
-        if (n > 0) {
-            touchActivity();
-
-            if (!response_parser_.isComplete()) {
-                const http::ParseResult res = response_parser_.feed(buf, static_cast<size_t>(n));
-                if (res == http::ParseResult::Incomplete) {
+                if (code < 0 && errno != EINPROGRESS && errno != EINTR) {
                     continue;
                 }
-                if (res != http::ParseResult::Complete) {
-                    fail(502, "Invalid HTTP response from upstream");
-                    return;
-                }
 
-                const auto& head = response_parser_.head();
-                std::string serialized_headers = response_parser_.serializeHeadersForClient();
-                if (callbacks_.on_headers) {
-                    callbacks_.on_headers(head, serialized_headers);
-                }
-                if (state_ == State::Finished) {
-                    return;
-                }
+                socket_ = std::move(sock);
+                std::weak_ptr<UpstreamSession> weak_self = shared_from_this();
+                event_loop_.addFd(socket_.fd(), POLLOUT, [weak_self](short revents) {
+                    if (auto self = weak_self.lock()) {
+                        self->handleSocketEvent(revents);
+                    }
+                });
 
-                // Responses without body (1xx, 204, 304)
-                if ((head.status_code >= 100 && head.status_code < 200) ||
-                    head.status_code == 204 || head.status_code == 304) {
-                    complete();
-                    return;
+                if (code == 0) {
+                    onConnected();
                 }
-
-                std::vector<uint8_t> rem = response_parser_.bodyRemainder();
-                response_parser_.clearBodyRemainder();
-                if (!rem.empty()) {
-                    processBodyBytes(rem.data(), rem.size());
-                } else if (head.content_length.has_value() && *head.content_length == 0) {
-                    complete();
-                    return;
-                }
-            } else {
-                processBodyBytes(reinterpret_cast<const uint8_t*>(buf), static_cast<size_t>(n));
-            }
-        } else if (n == 0) {
-            if (!response_parser_.isComplete()) {
-                fail(502, "Upstream closed connection before sending headers");
                 return;
+            } catch (const std::exception&) {
+                // Try next resolved address
             }
-            const auto& head = response_parser_.head();
-
-            if (head.content_length.has_value() && body_bytes_received_ < *head.content_length) {
-                fail(502, "Upstream closed connection prematurely");
-                return;
-            }
-            complete();
-            return;
-        } else {
-            if (errno == EINTR) {
-                continue;
-            }
-            if (errno == EAGAIN || errno == EWOULDBLOCK) {
-                break;
-            }
-            fail(502, "Upstream recv error: " + std::string(std::strerror(errno)));
-            return;
         }
-    }
-}
 
-void UpstreamSession::processBodyBytes(const uint8_t* data, size_t len) {
-    const auto& head = response_parser_.head();
-
-    size_t to_take = len;
-    if (head.content_length.has_value()) {
-        const size_t expected = *head.content_length;
-        const size_t remaining = (expected > body_bytes_received_) ? (expected - body_bytes_received_) : 0;
-        to_take = std::min(len, remaining);
+        fail(502, "Failed to connect to upstream " + request_.host_header);
     }
 
-    if (to_take > 0) {
-        body_bytes_received_ += to_take;
-        if (callbacks_.on_body_chunk) {
-            callbacks_.on_body_chunk(std::vector<uint8_t>(data, data + to_take));
-        }
+    void UpstreamSession::onConnected() {
+        state_ = State::ActiveIo;
+        resetLastActivity();
+        updateSocketEvents();
+    }
+
+    void UpstreamSession::handleSocketEvent(short revents) {
         if (state_ == State::Finished) {
             return;
         }
-    }
 
-    if (head.content_length.has_value() && body_bytes_received_ >= *head.content_length) {
-        complete();
-    }
-}
-
-void UpstreamSession::updateSocketEvents() {
-    if (!sock_.valid()) {
-        return;
-    }
-    short events = 0;
-    if (!read_paused_) {
-        events |= POLLIN;
-    }
-    if (write_offset_ < write_buffer_.size()) {
-        events |= POLLOUT;
-    }
-    loop_.updateFd(sock_.fd(), events);
-}
-
-void UpstreamSession::touchActivity() noexcept {
-    last_activity_ = EventLoop::Clock::now();
-}
-
-void UpstreamSession::scheduleWatchdog() {
-    std::weak_ptr<UpstreamSession> weak_self = shared_from_this();
-    loop_.runAfter(std::chrono::seconds(1), [weak_self]() {
-        auto self = weak_self.lock();
-        if (!self || self->state_ == State::Finished) {
+        if (state_ == State::Connecting) {
+            if (revents & (POLLOUT | POLLERR | POLLHUP)) {
+                if (socket_.getPendingError() == 0) {
+                    onConnected();
+                } else {
+                    cleanupSocket();
+                    tryConnectNextEndpoint();
+                }
+            }
             return;
         }
 
-        if (EventLoop::Clock::now() - self->last_activity_ >= kIdleTimeout) {
-            self->fail(504, "Upstream gateway timeout");
+        if (state_ == State::ActiveIo) {
+            if ((revents & POLLOUT) && write_offset_ < write_buffer_.size()) {
+                handleWrite();
+            }
+            if (state_ == State::Finished) {
+                return;
+            }
+            if (revents & (POLLIN | POLLHUP | POLLERR)) {
+                handleRead();
+            }
+        }
+    }
+
+    void UpstreamSession::handleWrite() {
+        while (write_offset_ < write_buffer_.size()) {
+            const ssize_t sent = ::send(
+                socket_.fd(),
+                write_buffer_.data() + write_offset_,
+                write_buffer_.size() - write_offset_,
+                MSG_NOSIGNAL
+            );
+
+            if (sent > 0) {
+                write_offset_ += static_cast<size_t>(sent);
+                resetLastActivity();
+            } else if (sent < 0) {
+                if (errno == EINTR) {
+                    continue;
+                }
+                if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                    break;
+                }
+                fail(502, "Upstream send error: " + std::string(std::strerror(errno)));
+                return;
+            }
+        }
+
+        if (write_offset_ >= write_buffer_.size()) {
+            write_buffer_.clear();
+            write_buffer_.shrink_to_fit();
+            updateSocketEvents();
+        }
+    }
+
+    void UpstreamSession::handleRead() {
+        char buf[65536];
+
+        while (!read_paused_ && state_ == State::ActiveIo) {
+            const ssize_t n = ::recv(socket_.fd(), buf, sizeof(buf), 0);
+            if (n > 0) {
+                resetLastActivity();
+
+                if (!response_parser_.isComplete()) {
+                    const http::ParseResult res = response_parser_.feed(buf, static_cast<size_t>(n));
+                    if (res == http::ParseResult::Incomplete) {
+                        continue;
+                    }
+                    if (res != http::ParseResult::Complete) {
+                        fail(502, "Invalid HTTP response from upstream");
+                        return;
+                    }
+
+                    const auto& head = response_parser_.head();
+                    std::string serialized_headers = response_parser_.serializeHeadersForClient();
+                    if (callbacks_.on_headers) {
+                        callbacks_.on_headers(head, serialized_headers);
+                    }
+                    if (state_ == State::Finished) {
+                        return;
+                    }
+
+                    // Responses without body (1xx, 204, 304)
+                    if ((head.status_code >= 100 && head.status_code < 200) ||
+                        head.status_code == 204 || head.status_code == 304) {
+                        complete();
+                        return;
+                    }
+
+                    std::vector<uint8_t> body = response_parser_.bodyRemainder();
+                    response_parser_.clearBodyRemainder();
+                    if (!body.empty()) {
+                        processBodyBytes(body.data(), body.size());
+                    } else if (head.content_length.has_value() && *head.content_length == 0) {
+                        complete();
+                        return;
+                    }
+                } else {
+                    processBodyBytes(reinterpret_cast<const uint8_t *>(buf), static_cast<size_t>(n));
+                }
+            } else if (n == 0) {
+                if (!response_parser_.isComplete()) {
+                    fail(502, "Upstream closed connection before sending headers");
+                    return;
+                }
+                const auto& head = response_parser_.head();
+
+                if (head.content_length.has_value() && body_bytes_received_ < *head.content_length) {
+                    fail(502, "Upstream closed connection prematurely");
+                    return;
+                }
+                complete();
+                return;
+            } else {
+                if (errno == EINTR) {
+                    continue;
+                }
+                if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                    break;
+                }
+                fail(502, "Upstream recv error: " + std::string(std::strerror(errno)));
+                return;
+            }
+        }
+    }
+
+    void UpstreamSession::processBodyBytes(const uint8_t* data, size_t len) {
+        const auto& head = response_parser_.head();
+
+        size_t to_take = len;
+        if (head.content_length.has_value()) {
+            const size_t expected = *head.content_length;
+            const size_t remaining = (expected > body_bytes_received_) ? (expected - body_bytes_received_) : 0;
+            to_take = std::min(len, remaining);
+        }
+
+        if (to_take > 0) {
+            body_bytes_received_ += to_take;
+            if (callbacks_.on_body_chunk) {
+                callbacks_.on_body_chunk(std::vector<uint8_t>(data, data + to_take));
+            }
+            if (state_ == State::Finished) {
+                return;
+            }
+        }
+
+        if (head.content_length.has_value() && body_bytes_received_ >= *head.content_length) {
+            complete();
+        }
+    }
+
+    void UpstreamSession::updateSocketEvents() {
+        if (!socket_.valid()) {
             return;
         }
-        self->scheduleWatchdog();
-    });
-}
+        short events = 0;
+        if (!read_paused_) {
+            events |= POLLIN;
+        }
+        if (write_offset_ < write_buffer_.size()) {
+            events |= POLLOUT;
+        }
+        event_loop_.updateFd(socket_.fd(), events);
+    }
 
-void UpstreamSession::cleanupSocket() {
-    if (sock_.valid()) {
-        loop_.removeFd(sock_.fd());
-        sock_.close();
+    void UpstreamSession::resetLastActivity() noexcept {
+        last_activity_ = EventLoop::Clock::now();
+    }
+
+    void UpstreamSession::addScheduleWatchdogTimer() {
+        std::weak_ptr<UpstreamSession> weak_self = shared_from_this();
+        event_loop_.runAfter(std::chrono::seconds(1), [weak_self]() {
+            auto self = weak_self.lock();
+            if (!self || self->state_ == State::Finished) {
+                return;
+            }
+
+            if (EventLoop::Clock::now() - self->last_activity_ >= kIdleTimeout) {
+                self->fail(504, "Upstream gateway timeout");
+                return;
+            }
+            self->addScheduleWatchdogTimer();
+        });
+    }
+
+    void UpstreamSession::cleanupSocket() {
+        if (socket_.valid()) {
+            event_loop_.removeFd(socket_.fd());
+            socket_.close();
+        }
+    }
+
+    void UpstreamSession::complete() {
+        if (state_ == State::Finished) {
+            return;
+        }
+        state_ = State::Finished;
+        cleanupSocket();
+
+        auto cbs = std::move(callbacks_);
+        callbacks_ = Callbacks{};
+        auto keepalive = std::move(self_keepalive_);
+
+        if (cbs.on_complete) {
+            cbs.on_complete();
+        }
+    }
+
+    void UpstreamSession::fail(int status_code, const std::string& reason) {
+        if (state_ == State::Finished) {
+            return;
+        }
+        const int fd = socket_.valid() ? socket_.fd() : -1;
+        core::Logger::instance().error(reason, fd, request_.canonical_url);
+
+        state_ = State::Finished;
+        cleanupSocket();
+
+        auto cbs = std::move(callbacks_);
+        callbacks_ = Callbacks{};
+        auto keepalive = std::move(self_keepalive_);
+
+        if (cbs.on_error) {
+            cbs.on_error(status_code, reason);
+        }
     }
 }
 
-void UpstreamSession::complete() {
-    if (state_ == State::Finished) {
-        return;
-    }
-    state_ = State::Finished;
-    cleanupSocket();
-
-    auto cbs = std::move(callbacks_);
-    callbacks_ = Callbacks{};
-    auto keepalive = std::move(self_keepalive_);
-
-    if (cbs.on_complete) {
-        cbs.on_complete();
-    }
-}
-
-void UpstreamSession::fail(int status_code, const std::string& reason) {
-    if (state_ == State::Finished) {
-        return;
-    }
-    const int fd = sock_.valid() ? sock_.fd() : -1;
-    core::Logger::instance().error(reason, fd, request_.canonical_url);
-
-    state_ = State::Finished;
-    cleanupSocket();
-
-    auto cbs = std::move(callbacks_);
-    callbacks_ = Callbacks{};
-    auto keepalive = std::move(self_keepalive_);
-
-    if (cbs.on_error) {
-        cbs.on_error(status_code, reason);
-    }
-}
-
-}
 // ==================== ./net/UpstreamSession.hpp ====================
 
 #pragma once
@@ -3853,14 +3890,14 @@ private:
     void processBodyBytes(const uint8_t* data, size_t len);
     void updateSocketEvents();
 
-    void touchActivity() noexcept;
-    void scheduleWatchdog();
+    void resetLastActivity() noexcept;
+    void addScheduleWatchdogTimer();
     void cleanupSocket();
 
     void complete();
     void fail(int status_code, const std::string& reason);
 
-    EventLoop& loop_;
+    EventLoop& event_loop_;
     DnsResolver& dns_resolver_;
     http::HttpRequest request_;
     Callbacks callbacks_;
@@ -3869,7 +3906,7 @@ private:
     std::vector<ResolvedEndpoint> endpoints_;
     size_t next_endpoint_idx_ = 0;
 
-    Socket sock_;
+    Socket socket_;
     std::string write_buffer_;
     size_t write_offset_ = 0;
     bool read_paused_ = false;

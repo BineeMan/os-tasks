@@ -66,7 +66,7 @@ namespace proxy::cache {
         // Producer (UpstreamSession) interface
         void setUpstreamPauseCallback(PauseUpstreamCallback cb);
 
-        void onUpstreamHeaders(const http::HttpResponseHead& head, std::string serialized_headers);
+        void onUpstreamHeaders(const http::HttpResponseHead& http_head, std::string serialized_headers);
 
         void appendBodyChunk(std::vector<uint8_t>&& chunk);
 
@@ -94,7 +94,7 @@ namespace proxy::cache {
     private:
         struct Subscriber {
             uint64_t id = 0;
-            net::EventLoop* loop = nullptr;
+            net::EventLoop* event_loop = nullptr;
             std::function<void()> on_update;
             size_t read_offset = 0;
             bool paused = false;

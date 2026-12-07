@@ -19,14 +19,14 @@ namespace proxy::net {
 
     void DnsResolver::stop() {
         {
-            std::lock_guard<std::mutex> lock(mutex_);
+            std::lock_guard lock(mutex_);
             if (stopping_) {
                 return;
             }
             stopping_ = true;
         }
         cv_.notify_all();
-        for (auto &t: workers_) {
+        for (auto& t: workers_) {
             if (t.joinable()) {
                 t.join();
             }
@@ -36,7 +36,7 @@ namespace proxy::net {
 
     void DnsResolver::resolveAsync(std::string host,
                                    uint16_t port,
-                                   EventLoop &target_loop,
+                                   EventLoop& target_loop,
                                    ResolveCallback callback) {
         bool is_stopping = false;
         {
@@ -44,16 +44,21 @@ namespace proxy::net {
             if (stopping_) {
                 is_stopping = true;
             } else {
-                queue_.push(Task{std::move(host), port, &target_loop, std::move(callback)});
+                queue_.push(Task {
+                    .host = std::move(host),
+                    .port = port,
+                    .target_event_loop = &target_loop,
+                    .callback = std::move(callback)
+                });
             }
         }
 
         if (is_stopping) {
             if (callback) {
-                DnsResult aborted;
-                aborted.success = false;
-                aborted.error_message = "DNS resolver is shutting down";
-                target_loop.post([cb = std::move(callback), res = std::move(aborted)]() mutable {
+                DnsResult dns_result;
+                dns_result.success = false;
+                dns_result.error_message = "DNS resolver is shutting down";
+                target_loop.post([cb = std::move(callback), res = std::move(dns_result)]() mutable {
                     cb(std::move(res));
                 });
             }
@@ -77,22 +82,22 @@ namespace proxy::net {
             }
 
             DnsResult res = resolve(task.host, task.port);
-            if (task.target_loop && task.callback) {
-                task.target_loop->post([cb = std::move(task.callback), r = std::move(res)]() mutable {
+            if (task.target_event_loop && task.callback) {
+                task.target_event_loop->post([cb = std::move(task.callback), r = std::move(res)]() mutable {
                     cb(std::move(r));
                 });
             }
         }
     }
 
-    void DnsResolver::sortIpv4First(std::vector<ResolvedEndpoint> &endpoints) {
+    void DnsResolver::sortIpv4First(std::vector<ResolvedEndpoint>& endpoints) {
         std::stable_sort(endpoints.begin(), endpoints.end(),
-                         [](const ResolvedEndpoint &a, const ResolvedEndpoint &b) {
+                         [](const ResolvedEndpoint& a, const ResolvedEndpoint& b) {
                              return (a.family == AF_INET) && (b.family != AF_INET);
                          });
     }
 
-    DnsResult DnsResolver::resolve(const std::string &host, uint16_t port) {
+    DnsResult DnsResolver::resolve(const std::string& host, uint16_t port) {
         DnsResult result;
 
         addrinfo addr_info{};
@@ -101,7 +106,7 @@ namespace proxy::net {
         addr_info.ai_protocol = IPPROTO_TCP;
 
         const std::string port_str = std::to_string(port);
-        addrinfo *raw_list = nullptr;
+        addrinfo* raw_list = nullptr;
 
         int rc = ::getaddrinfo(host.c_str(), port_str.c_str(), &addr_info, &raw_list);
         if (rc != 0) {
@@ -110,7 +115,7 @@ namespace proxy::net {
             return result;
         }
 
-        for (addrinfo *rp = raw_list; rp != nullptr; rp = rp->ai_next) {
+        for (addrinfo* rp = raw_list; rp != nullptr; rp = rp->ai_next) {
             if (rp->ai_addr == nullptr || rp->ai_addrlen > sizeof(sockaddr_storage)) {
                 continue;
             }

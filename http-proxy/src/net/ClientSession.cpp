@@ -17,7 +17,7 @@ namespace proxy::net {
                                  std::string client_addr,
                                  std::function<void()> on_closed,
                                  UpstreamCreatedCallback on_upstream_created)
-        : loop_(client_loop),
+        : client_loop_(client_loop),
           upstream_loop_(upstream_loop),
           dns_resolver_(dns_resolver),
           cache_manager_(cache_manager),
@@ -41,7 +41,7 @@ namespace proxy::net {
         core::Logger::instance().debug("Client session started from " + client_addr_, client_sock_.fd());
 
         std::weak_ptr weak_self = shared_from_this();
-        loop_.addFd(client_sock_.fd(), POLLIN, [weak_self](short revents) {
+        client_loop_.addFd(client_sock_.fd(), POLLIN, [weak_self](short revents) {
             if (auto self = weak_self.lock()) {
                 self->handleClientEvent(revents);
             }
@@ -54,9 +54,9 @@ namespace proxy::net {
 
     void ClientSession::detachFromCache() {
         if (cache_entry_) {
-            if (cache_sub_id_ != 0) {
-                cache_entry_->unsubscribe(cache_sub_id_);
-                cache_sub_id_ = 0;
+            if (cache_subscriber_id_ != 0) {
+                cache_entry_->unsubscribe(cache_subscriber_id_);
+                cache_subscriber_id_ = 0;
             }
             cache_entry_->releaseReader();
             cache_entry_.reset();
@@ -75,8 +75,8 @@ namespace proxy::net {
         if (client_sock_.valid()) {
             core::Logger::instance().debug("Closing client session",
                                            client_sock_.fd(),
-                                           request_parser_.get_request().canonical_url);
-            loop_.removeFd(client_sock_.fd());
+                                           http_request_parser_.get_request().canonical_url);
+            client_loop_.removeFd(client_sock_.fd());
             client_sock_.close();
         }
 
@@ -93,7 +93,7 @@ namespace proxy::net {
         }
 
         const int fd = client_sock_.valid() ? client_sock_.fd() : -1;
-        const std::string& url = request_parser_.get_request().canonical_url;
+        const std::string& url = http_request_parser_.get_request().canonical_url;
 
         if (status_code >= 500) {
             core::Logger::instance().error("Responding " + std::to_string(status_code) + ": " + details, fd, url);
@@ -136,7 +136,7 @@ namespace proxy::net {
         if (!out_queue_.empty()) {
             events |= POLLOUT;
         }
-        loop_.updateFd(client_sock_.fd(), events);
+        client_loop_.updateFd(client_sock_.fd(), events);
     }
 
     void ClientSession::handleClientEvent(short revents) {
@@ -166,7 +166,7 @@ namespace proxy::net {
         while (state_ == State::ReadingRequestHeaders) {
             const ssize_t n = ::recv(client_sock_.fd(), buf, sizeof(buf), 0);
             if (n > 0) {
-                const http::ParseResult res = request_parser_.feed(
+                const http::ParseResult res = http_request_parser_.feed(
                     reinterpret_cast<const char *>(buf), static_cast<size_t>(n));
 
                 if (res == http::ParseResult::Incomplete) {
@@ -200,42 +200,44 @@ namespace proxy::net {
         updateClientPollEvents();
 
         try {
-            const auto& req = request_parser_.get_request();
+            const auto& req = http_request_parser_.get_request();
             auto lookup_result = cache_manager_.acquireOrCreate(req.canonical_url);
             cache_entry_ = std::move(lookup_result.cache_data);
 
             std::weak_ptr weak_self = shared_from_this();
-            cache_sub_id_ = cache_entry_->subscribe(&loop_, [weak_self]() {
+            cache_subscriber_id_ = cache_entry_->subscribe(&client_loop_, [weak_self]() {
                 if (auto self = weak_self.lock()) {
                     self->onCacheUpdated();
                 }
             });
 
             if (lookup_result.is_leader) {
-                std::string serialized_req = request_parser_.serializeForUpstream();
+                std::string serialized_req = http_request_parser_.serializeForUpstream();
                 auto entry_ptr = cache_entry_;
                 http::HttpRequest req_copy = req;
                 auto on_created = on_upstream_created_;
                 EventLoop* up_loop_ptr = &upstream_loop_;
                 DnsResolver* dns_ptr = &dns_resolver_;
 
-                upstream_loop_.post([up_loop_ptr,
+                upstream_loop_.post([ up_loop_ptr,
                         dns_ptr,
                         entry_ptr,
                         req_copy = std::move(req_copy),
                         serialized_req = std::move(serialized_req),
-                        on_created = std::move(on_created)]() mutable {
-                        UpstreamSession::Callbacks cbs;
-                        cbs.on_headers = [entry_ptr](const http::HttpResponseHead& head, const std::string& hdrs) {
-                            entry_ptr->onUpstreamHeaders(head, hdrs);
-                        };
-                        cbs.on_body_chunk = [entry_ptr](std::vector<uint8_t>&& chunk) {
+                        on_created = std::move(on_created)
+                    ]
+                    () mutable {
+                        UpstreamSession::Callbacks callbacks;
+                        callbacks.on_headers = [entry_ptr] (const http::HttpResponseHead& head, const std::string& hdrs) {
+                                    entry_ptr->onUpstreamHeaders(head, hdrs);
+                                };
+                        callbacks.on_body_chunk = [entry_ptr](std::vector<uint8_t>&& chunk) {
                             entry_ptr->appendBodyChunk(std::move(chunk));
                         };
-                        cbs.on_complete = [entry_ptr]() {
+                        callbacks.on_complete = [entry_ptr]() {
                             entry_ptr->markComplete();
                         };
-                        cbs.on_error = [entry_ptr](int code, const std::string& reason) {
+                        callbacks.on_error = [entry_ptr](int code, const std::string& reason) {
                             entry_ptr->markError(code, reason);
                         };
 
@@ -244,23 +246,23 @@ namespace proxy::net {
                             *dns_ptr,
                             std::move(req_copy),
                             std::move(serialized_req),
-                            std::move(cbs));
+                            std::move(callbacks));
 
                         if (on_created) {
                             on_created(upstream);
                         }
 
-                        std::weak_ptr<UpstreamSession> weak_up = upstream;
-                        entry_ptr->setUpstreamPauseCallback([weak_up, up_loop_ptr](bool paused) {
-                            up_loop_ptr->post([weak_up, paused]() {
-                                if (auto up = weak_up.lock()) {
+                        std::weak_ptr<UpstreamSession> session_ptr = upstream;
+                        entry_ptr->setUpstreamPauseCallback([session_ptr, up_loop_ptr](bool paused) {
+                            up_loop_ptr->post([session_ptr, paused]() {
+                                if (auto up = session_ptr.lock()) {
                                     up->setReadPaused(paused);
                                 }
                             });
                         });
-                        entry_ptr->setUpstreamCancelCallback([weak_up, up_loop_ptr]() {
-                            up_loop_ptr->post([weak_up]() {
-                                if (auto up = weak_up.lock()) {
+                        entry_ptr->setUpstreamCancelCallback([session_ptr, up_loop_ptr]() {
+                            up_loop_ptr->post([session_ptr]() {
+                                if (auto up = session_ptr.lock()) {
                                     up->cancel();
                                 }
                             });
@@ -319,7 +321,7 @@ namespace proxy::net {
         }
 
         const bool paused = (queued_out_bytes_ >= kHighWatermarkBytes);
-        cache_entry_->updateSubscriberOffset(cache_sub_id_, cache_read_offset_, paused);
+        cache_entry_->updateSubscriberOffset(cache_subscriber_id_, cache_read_offset_, paused);
 
         if (cache_eof_reached_) {
             detachFromCache();
@@ -348,7 +350,7 @@ namespace proxy::net {
                 core::Logger::instance().debug(
                     std::string("Client disconnected during write: ") + std::strerror(errno),
                     client_sock_.fd(),
-                    request_parser_.get_request().canonical_url);
+                    http_request_parser_.get_request().canonical_url);
                 closeSession();
                 return;
             }

@@ -7,8 +7,8 @@
 
 namespace proxy::cache {
     CacheManager::CacheManager(size_t initial_size, size_t max_size, std::chrono::seconds ttl)
-        : initial_size_(initial_size),
-          max_size_(max_size),
+        : initial_cache_size_(initial_size),
+          cache_max_size_(max_size),
           ttl_(ttl),
           allocated_capacity_(initial_size) {
     }
@@ -25,7 +25,7 @@ namespace proxy::cache {
                 // Move to front of LRU
                 lru_list_.splice(lru_list_.begin(), lru_list_, node.lru_it);
                 core::Logger::instance().debug("Cache HIT / Singleflight join", -1, url);
-                return LookupResult{.cache_data = node.cache_data, .is_leader = false};
+                return LookupResult { .cache_data = node.cache_data, .is_leader = false };
             }
 
             // Entry expired or failed -> remove from map so a fresh fetch starts.
@@ -36,7 +36,7 @@ namespace proxy::cache {
 
         auto entry = std::make_shared<CacheEntry>(
             url,
-            max_size_,
+            cache_max_size_,
             ttl_,
             [this](ssize_t delta) { onEntryBytesDelta(delta); },
             [this](const std::string& u, CacheEntry* raw) { invalidateEntry(u, raw); });
@@ -44,10 +44,10 @@ namespace proxy::cache {
         entry->addReader();
 
         lru_list_.push_front(url);
-        cache_entries_.emplace(url, MapNode{entry, lru_list_.begin()});
+        cache_entries_.emplace(url, MapNode {.cache_data = entry, .lru_it = lru_list_.begin()});
 
         core::Logger::instance().debug("Cache MISS -> starting upstream fetch", -1, url);
-        return LookupResult{std::move(entry), true};
+        return LookupResult { .cache_data = std::move(entry), .is_leader = true };
     }
 
     void CacheManager::invalidateEntry(const std::string& url, CacheEntry* target) {
@@ -111,23 +111,27 @@ namespace proxy::cache {
         {
             std::lock_guard<std::mutex> lock(mutex_);
 
-            // 1. Dynamic segment expansion up to max_size_ before evicting live entries
-            size_t current_used = used_bytes_.load(std::memory_order_acquire);
-            size_t current_cap = allocated_capacity_.load(std::memory_order_acquire);
-            if (current_used > current_cap && current_cap < max_size_) {
-                size_t next_cap = std::min(max_size_, std::max(current_used, current_cap * 2));
-                allocated_capacity_.store(next_cap, std::memory_order_release);
+            // 1. Динамическое расширение сегмента памяти до max_size_ перед вытеснением живых записей
+            const size_t currently_used = used_bytes_.load(std::memory_order_acquire);
+            size_t current_capacity = allocated_capacity_.load(std::memory_order_acquire);
+            if (currently_used > current_capacity && current_capacity < cache_max_size_) {
+                size_t next_capacity = std::min(
+                    cache_max_size_,
+                    std::max(currently_used, current_capacity * 2)
+                );
+                allocated_capacity_.store(next_capacity, std::memory_order_release);
                 core::Logger::instance().notice(
-                    "Cache segment expanded: " + std::to_string(current_cap) + " -> " +
-                    std::to_string(next_cap) + " bytes (max=" + std::to_string(max_size_) + ")");
+                    "Cache segment expanded: " + std::to_string(current_capacity) + " -> " +
+                    std::to_string(next_capacity) + " bytes (max=" + std::to_string(cache_max_size_) + ")"
+                );
             }
 
-            // 2. Sweep expired entries that have NO active readers
+            // 2. Очистка просроченных записей, у которых НЕТ активных читателей
             for (auto it = cache_entries_.begin(); it != cache_entries_.end();) {
-                auto& entry = it->second.cache_data;
-                if (entry->isExpired(now) && entry->activeReaders() == 0) {
-                    core::Logger::instance().debug("GC removing expired cache entry", -1, entry->url());
-                    retired_entries.push_back(entry);
+                auto& cache_entry = it->second.cache_data;
+                if (cache_entry->isExpired(now) && cache_entry->activeReaders() == 0) {
+                    core::Logger::instance().debug("GC removing expired cache entry", -1, cache_entry->url());
+                    retired_entries.push_back(cache_entry);
                     lru_list_.erase(it->second.lru_it);
                     it = cache_entries_.erase(it);
                 } else {
@@ -135,15 +139,15 @@ namespace proxy::cache {
                 }
             }
 
-            // 3. Evict LRU entries with activeReaders() == 0 if memory exceeds allocated capacity
-            current_cap = allocated_capacity_.load(std::memory_order_acquire);
+            // 3. Вытеснение самых давно неиспользуемых записей (LRU) с activeReaders() == 0, если память все еще превышает выделенную емкость
+            current_capacity = allocated_capacity_.load(std::memory_order_acquire);
             size_t tracked_bytes = 0;
             for (const auto& [u, node]: cache_entries_) {
                 tracked_bytes += node.cache_data->accountedBytes();
             }
 
             auto lru_it = lru_list_.end();
-            while (tracked_bytes > current_cap && lru_it != lru_list_.begin()) {
+            while (tracked_bytes > current_capacity && lru_it != lru_list_.begin()) {
                 --lru_it;
                 auto map_it = cache_entries_.find(*lru_it);
                 if (map_it == cache_entries_.end()) {
@@ -163,7 +167,7 @@ namespace proxy::cache {
             }
         }
 
-        // Destroy retired entries outside mutex_ so CacheEntry::~CacheEntry updates used_bytes_ lock-free
+        // Уничтожить списанные записи вне mutex_, чтобы деструктор CacheEntry::~CacheEntry обновлял used_bytes_ без блокировок
         retired_entries.clear();
     }
 }

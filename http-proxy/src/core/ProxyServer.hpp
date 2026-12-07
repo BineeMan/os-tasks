@@ -47,8 +47,8 @@ namespace proxy::core {
 
         Config config_;
         SignalHandler signal_handler_;
-        net::EventLoop acceptor_loop_;
-        net::Socket listener_;
+        net::EventLoop acceptor_event_loop_;
+        net::Socket listener_socket_;
 
         cache::CacheManager cache_manager_;
         cache::CacheGCWorker cache_gc_worker_;
@@ -56,8 +56,8 @@ namespace proxy::core {
         net::EventLoop upstream_loop_;
         std::thread upstream_thread_;
 
-        std::vector<std::unique_ptr<net::EventLoop> > worker_loops_;
-        std::vector<std::thread> worker_threads_;
+        std::vector<std::unique_ptr<net::EventLoop> > client_worker_loops_;
+        std::vector<std::thread> client_worker_threads_;
 
         std::atomic<size_t> next_worker_{0};
         std::atomic<size_t> active_sessions_count_{0};

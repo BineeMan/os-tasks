@@ -3,89 +3,75 @@
 Многопоточный кэширующий HTTP/1.0-прокси-сервер, построенный на неблокирующем вводе-выводе (`poll`), конечных автоматах сессий и потоковом кэше с поддержкой паттерна Singleflight.
 
 ---
+```text
+[ Внешние клиенты (HTTP/1.0) ]
+                                      │
+                                      ▼ (accept4)
+┌─────────────────────────────────────────────────────────────────────────┐
+│ Main Thread: acceptor_loop_ (EventLoop)                                 │
+│  • listener_ (TCP :8080, NONBLOCK)   • signal_handler_ (signalfd)       │
+└──────────────┬──────────────────────────────────────────────────────────┘
+               │ Round-Robin: target_loop.post(...)
+               ▼
+┌─────────────────────────────────────┐    ┌──────────────────────────────┐
+│ Client Worker Pool (N потоков)      │    │ CacheGCWorker (1 поток)      │
+│  • EventLoop[0..N-1]                │    │  • Спит на condition_variable│
+│  • Множество ClientSession на поток │    │  • Расширение сегмента / LRU │
+└──────────────┬──────────────────────┘    └──────────────┬───────────────┘
+               │ acquireOrCreate() / subscribe()          │ runMaintenanceCycle()
+               ▼                                          ▼
+┌─────────────────────────────────────────────────────────────────────────┐
+│ CacheManager & CacheEntry (Потокобезопасный Pub-Sub кэш + Singleflight) │
+│  • Хранит заголовки и чанки тела в RAM (с контролем TTL и LRU)          │
+│  • Режим Bypassed (pass-through) для ответов != 200 или > cache-max-size│
+└──────────────┬──────────────────────────────────────────────────────────┘
+               │ post() (если is_leader == true)
+               ▼
+┌─────────────────────────────────────┐    ┌──────────────────────────────┐
+│ Upstream I/O Thread (1 поток)       │◄──►│ DnsResolver Pool (4 потока)  │
+│  • upstream_loop_ (EventLoop)       │    │  • Блокирующий getaddrinfo() │
+│  • Все UpstreamSession + Watchdog   │    │  • Возврат через loop.post() │
+└──────────────┬──────────────────────┘    └──────────────────────────────┘
+               │ Неблокирующий TCP connect / send / recv
+               ▼
+                        [ Целевые HTTP-серверы ]
+```
 
 ## 1. Архитектура и взаимодействие модулей
 
 Сервер спроектирован по паттерну **Reactor** и разделяет обработку соединений между специализированными группами потоков:
 
-```text
-                       ┌──────────────────────────┐
-                       │      Acceptor Thread     │
-                       │ (acceptor_loop_ + poll)  │
-                       │  • listener_ (port 8080) │
-                       │  • SignalHandler (sfd_)  │
-                       └────────────┬─────────────┘
-                                    │ Round-Robin (или 503 при переполнении)
-           ┌────────────────────────┼────────────────────────┐
-           ▼                        ▼                        ▼
-┌─────────────────────┐  ┌─────────────────────┐  ┌─────────────────────┐
-│ Client Worker Loop 1│  │ Client Worker Loop 2│  │ Client Worker Loop N│
-│  • ClientSession(s) │  │  • ClientSession(s) │  │  • ClientSession(s) │
-└──────────┬──────────┘  └──────────┬──────────┘  └──────────┬──────────┘
-           │                        │                        │
-           └────────────────────────┼────────────────────────┘
-                                    │ Singleflight (acquireOrCreate)
-                                    ▼
-                       ┌──────────────────────────┐
-                       │       CacheManager       │◄────┐
-                       │  URL -> CacheEntry (LRU) │     │
-                       └────────────┬─────────────┘     │
-                                    │                   │
-                 Cache MISS         │            Очистка по TTL / LRU
-               (только 1 лидер)     │            (active_readers == 0)
-                                    ▼                   │
-                       ┌──────────────────────────┐  ┌──┴──────────────────┐
-                       │    Upstream EventLoop    │  │    CacheGCWorker    │
-                       │    • UpstreamSession     │  │   (фоновый поток)   │
-                       └────────────┬─────────────┘  └─────────────────────┘
-                                    │
-                                    ▼
-                       ┌──────────────────────────┐
-                       │       DnsResolver        │
-                       │  (пул потоков getaddrinfo)│
-                       └──────────────────────────┘
-```
+### Модули проекта
+* **`core/`** - жизненный цикл приложения:
+  * `Config` - парсинг и валидация CLI-параметров (`getopt_long`).
+  * `Logger` - потокобезопасное логирование (`DEBUG`, `LOG`, `NOTICE`, `WARN`, `ERROR`) с фиксацией ID потока, сокета и URL.
+  * `SignalHandler` - перехват `SIGINT` и `SIGTERM` через `signalfd` для безопасного `graceful shutdown`.
+  * `ProxyServer` - оркестратор потоков, ограничитель активных сессий (`503 Service Unavailable`) и координатор поэтапного завершения.
+* **`net/`** - сетевой слой и конечные автоматы:
+  * `Socket` - RAII-обёртка над неблокирующим файловым дескриптором.
+  * `EventLoop` - цикл событий на `poll()` с межпоточной очередью задач (`eventfd`) и мин-кучей таймеров (`runAfter`).
+  * `DnsResolver` - фоновый пул потоков для неблокирующего разрешения доменных имён через `getaddrinfo()`.
+  * `ClientSession` и `UpstreamSession` - неблокирующие конечные автоматы клиентских и серверных соединений (включая 10-секундный watchdog-таймаут для `504 Gateway Timeout`).
+* **`http/`** - разбор и генерация HTTP-сообщений:
+  * `HttpRequestParser` / `HttpResponseParser` / `ChunkedDecoder` - инкрементальные парсеры запросов (лимит заголовков 16 КБ), ответов (сохранение MIME-типа `Content-Type` и редиректов `3xx`) и декодер `Transfer-Encoding: chunked`.
+  * `HttpBuilder` - генератор стандартных ответов об ошибках (`400`, `500`, `502`, `503`, `504`).
+* **`cache/`** - потоковый кэш в оперативной памяти:
+  * `CacheEntry` - потоковый буфер ресурса с подсчётом активных читателей (`active_readers_`), подпиской клиентских `EventLoop` и режимом обхода (`Bypassed`) для ответов не-`200` или ресурсов больше `--cache-max-size`.
+  * `CacheManager` - потокобезопасная хэш-таблица `URL -> CacheEntry` со списком LRU и механизмом схлопывания параллельных запросов (Singleflight).
+  * `CacheGCWorker` - фоновый поток динамического расширения сегмента кэша и вытеснения устаревших записей.
 
-### Основные модули проекта
-* **`core/`** — жизненный цикл приложения:
-  * `Config` — парсинг и валидация CLI-параметров (`getopt_long`).
-  * `Logger` — потокобезопасное логирование (`DEBUG`, `LOG`, `NOTICE`, `WARN`, `ERROR`) с фиксацией ID потока, сокета и URL.
-  * `SignalHandler` — перехват `SIGINT` и `SIGTERM` через `signalfd` для безопасного `graceful shutdown`.
-  * `ProxyServer` — оркестратор потоков, ограничитель активных сессий (`503 Service Unavailable`) и координатор поэтапного завершения.
-* **`net/`** — сетевой слой и конечные автоматы:
-  * `Socket` — RAII-обёртка над неблокирующим файловым дескриптором.
-  * `EventLoop` — цикл событий на `poll()` с межпоточной очередью задач (`eventfd`) и мин-кучей таймеров (`runAfter`).
-  * `DnsResolver` — фоновый пул потоков для неблокирующего разрешения доменных имён через `getaddrinfo()`.
-  * `ClientSession` и `UpstreamSession` — неблокирующие конечные автоматы клиентских и серверных соединений (включая 10-секундный watchdog-таймаут для `504 Gateway Timeout`).
-* **`http/`** — разбор и генерация HTTP-сообщений:
-  * `HttpRequestParser` / `HttpResponseParser` / `ChunkedDecoder` — инкрементальные парсеры запросов (лимит заголовков 16 КБ), ответов (сохранение MIME-типа `Content-Type` и редиректов `3xx`) и декодер `Transfer-Encoding: chunked`.
-  * `HttpBuilder` — генератор стандартных ответов об ошибках (`400`, `500`, `502`, `503`, `504`).
-* **`cache/`** — потоковый кэш в оперативной памяти:
-  * `CacheEntry` — потоковый буфер ресурса с подсчётом активных читателей (`active_readers_`), подпиской клиентских `EventLoop` и режимом обхода (`Bypassed`) для ответов не-`200` или ресурсов больше `--cache-max-size`.
-  * `CacheManager` — потокобезопасная хэш-таблица `URL -> CacheEntry` со списком LRU и механизмом схлопывания параллельных запросов (Singleflight).
-  * `CacheGCWorker` — фоновый поток динамического расширения сегмента кэша и вытеснения устаревших записей.
-
-### Политика формирования ключа кэша
-В качестве ключа кэша используется **нормализованный канонический URL в нижнем регистре имени хоста, включая строку параметров запроса (`query string`)**:
+### Ключ кеша
+В качестве ключа кэша используется нормализованный канонический URL в нижнем регистре имени хоста:
 ```text
 http://<host>[:<port>]<path>[?<query>]
 ```
-* Порт `:80` опускается при нормализации (`http://example.com:80/index.html` $\rightarrow$ `http://example.com/index.html`).
-* Параметры запроса (`?page=2&sort=asc`) **входят в ключ кэша**, так как разные query-параметры в HTTP идентифицируют разные представления ресурса.
+* Порт `:80` опускается при нормализации
+* Параметры запроса (`?page=2&sort=asc`) **входят в ключ кэша**.
 * Кэшируются только успешные ответы `HTTP 200` на запросы `GET`. Методы `POST`, `PUT`, `DELETE`, `HEAD`, редиректы `3xx` и ответы с ошибками транслируются клиенту напрямую без кэширования.
 
 ---
 
 ## 2. Требования и сборка
-
-### Зависимости
-* Компилятор с поддержкой **C++20** (`GCC 11+` или `Clang 14+`)
-* **CMake** (версия `3.22` – `3.28`)
-* **Linux** (используются системные вызовы `poll`, `eventfd`, `signalfd`, `accept4`)
-* Для тестирования и профилирования: `valgrind`, `curl`, `python3`, `bc`
-
-### Варианты сборки
-
 1. **Стандартная сборка (Release / Debug):**
    ```bash
    cmake -B build
@@ -93,7 +79,7 @@ http://<host>[:<port>]<path>[?<query>]
    ```
    Исполняемый файл: `./build/http_proxy`.
 
-2. **Сборка с ThreadSanitizer (проверка потокобезопасности):**
+2. **Сборка с ThreadSanitizer:**
    ```bash
    cmake -B build-tsan -DENABLE_TSAN=ON
    cmake --build build-tsan -j
@@ -116,10 +102,10 @@ http://<host>[:<port>]<path>[?<query>]
 | :--- | :---: | :--- | :---: |
 | `--port <port>` | `-p` | TCP-порт, на котором прокси принимает подключения (`1..65535`) | `8080` |
 | `--max-client-threads <num>` | `-t` | Количество потоков в пуле клиентских `EventLoop` (`1..1024`) | `4` |
-| `--cache-initial-size <size>` | — | Начальный лимит памяти кэша (в байтах или с суффиксами `K`, `M`, `G`) | `1M` |
-| `--cache-max-size <size>` | — | Максимальный размер кэша (в байтах или с суффиксами `K`, `M`, `G`) | `10M` |
-| `--cache-ttl <seconds>` | — | Время жизни записи кэша после завершения её загрузки (в секундах) | `5` |
-| `--help` | `-h` | Вывод справки по флагам и завершение работы | — |
+| `--cache-initial-size <size>` | - | Начальный лимит памяти кэша (в байтах или с суффиксами `K`, `M`, `G`) | `1M` |
+| `--cache-max-size <size>` | - | Максимальный размер кэша (в байтах или с суффиксами `K`, `M`, `G`) | `10M` |
+| `--cache-ttl <seconds>` | - | Время жизни записи кэша после завершения её загрузки (в секундах) | `5` |
+| `--help` | `-h` | Вывод справки по флагам и завершение работы | - |
 
 ### Примеры запуска
 
@@ -133,7 +119,7 @@ http://<host>[:<port>]<path>[?<query>]
 ./build/http_proxy -p 8080 -t 8 --cache-initial-size 16M --cache-max-size 128M --cache-ttl 10
 ```
 
-### Корректное завершение (Graceful Shutdown)
+### Корректное завершение
 Для остановки сервера отправьте сигнал `SIGINT` (`Ctrl+C`) или `SIGTERM`:
 ```bash
 kill -TERM $(pidof http_proxy)
@@ -162,15 +148,12 @@ seq 1 20 | xargs -P 20 -I {} curl -s -o /dev/null -w "%{http_code}\n" -x http://
 
 ### Запуск автоматических тестов (`os-proxy-tests`)
 ```bash
-# Запустить прокси с запасом кэша под тестовые архивы
-./build/http_proxy -p 8080 -t 4 --cache-initial-size 10M --cache-max-size 100M --cache-ttl 5
+./1-sequential.sh --port 8080 --url http://127.0.0.1:8000/5MB.bin --requests 10 --timeout 15
+./2-concurrent-batches.sh --port 8080 --url http://127.0.0.1:8000/5MB.bin --requests 50 --timeout 15 --concurrency 20
+./3-cache-invalidation.sh --port 8080 --url http://127.0.0.1:8000/5MB.bin --requests 10 --timeout 15
+./4-parallel-clients.sh --port 8080 --url http://127.0.0.1:8000/5MB.bin --requests 500 --timeout 15
+./5-incremental-interrupt.sh --port 8080 --url http://127.0.0.1:8000/50MB.bin --requests 30 --timeout 30
 
-# В соседнем терминале запустить тестовые сценарии
-./1-sequential.sh --port 8080 --url http://xcal1.vodafone.co.uk/5MB.zip --requests 10 --timeout 60
-./2-concurrent-batches.sh --port 8080 --url http://xcal1.vodafone.co.uk/5MB.zip --requests 50 --timeout 10 --concurrency 20
-./3-cache-invalidation.sh --port 8080 --url http://xcal1.vodafone.co.uk/5MB.zip --requests 10 --timeout 10
-./4-parallel-clients.sh --port 8080 --url http://xcal1.vodafone.co.uk/5MB.zip --requests 500 --timeout 30
-./5-incremental-interrupt.sh --port 8080 --url http://xcal1.vodafone.co.uk/50MB.zip --requests 30 --timeout 60
 ```
 
 ### Проверка утечек памяти (Valgrind Memcheck)
