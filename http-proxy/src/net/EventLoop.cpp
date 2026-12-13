@@ -15,9 +15,9 @@ EventLoop::EventLoop() {
     }
 
     handlers_.emplace(wakeup_fd_, FdHandler{
-        POLLIN,
-        [this](short) { handleWakeup(); },
-        false
+        .events = POLLIN,
+        .callback = [this](short) { handleWakeup(); },
+        .removed = false
     });
 }
 
@@ -123,7 +123,7 @@ int EventLoop::computePollTimeoutMs() const {
     return static_cast<int>(std::min<int64_t>(diff + 1, 60000));
 }
 
-void EventLoop::completeTasks() {
+void EventLoop::completePendingTasks() {
     std::vector<Task> tasks;
     {
         std::lock_guard<std::mutex> lock(task_mutex_);
@@ -172,7 +172,7 @@ void EventLoop::run() {
         poll_fds.reserve(handlers_.size());
         for (const auto& [fd, handler] : handlers_) {
             if (!handler.removed) {
-                poll_fds.push_back(pollfd{fd, handler.events, 0});
+                poll_fds.push_back(pollfd{.fd = fd, .events = handler.events, .revents = 0});
             }
         }
 
@@ -197,12 +197,11 @@ void EventLoop::run() {
             }
         }
 
-        completeTasks();
+        completePendingTasks(); // Срочные задачи
         processTimers();
     }
 
-    // Drain any final tasks queued right before stop()
-    completeTasks();
+    completePendingTasks();
     cleanupRemovedFds();
 }
 

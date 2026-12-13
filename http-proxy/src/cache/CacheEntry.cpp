@@ -249,6 +249,7 @@ namespace proxy::cache {
             const bool exceeds_max_size =
                     http_head.content_length.has_value() && (*http_head.content_length > max_cache_size_);
 
+            // Не кешируем, если первышаем размер
             if (non_cacheable_status || exceeds_max_size) {
                 if (exceeds_max_size) {
                     core::Logger::instance().info(
@@ -299,6 +300,8 @@ namespace proxy::cache {
 
             if (state_ == State::Loading) {
                 const size_t total_entry_bytes = serialized_headers_.size() + data_.size();
+
+                // Если запись превышает max_cache_size_, то переводим в bypassed режим на лету
                 if (total_entry_bytes > max_cache_size_) {
                     core::Logger::instance().info(
                         "Streamed resource exceeded --cache-max-size (" +

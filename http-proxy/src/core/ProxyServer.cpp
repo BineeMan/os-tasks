@@ -158,7 +158,7 @@ namespace proxy::core {
                 }
 
                 auto weak_holder = std::make_shared<std::weak_ptr<net::ClientSession> >();
-                auto session = std::make_shared<net::ClientSession>(
+                const auto session = std::make_shared<net::ClientSession>(
                     target_loop,
                     upstream_loop_,
                     dns_resolver_,

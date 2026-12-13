@@ -139,7 +139,8 @@ namespace proxy::cache {
                 }
             }
 
-            // 3. Вытеснение самых давно неиспользуемых записей (LRU) с activeReaders() == 0, если память все еще превышает выделенную емкость
+            // 3. Вытеснение наиболее давно неиспользуемых записей (LRU) с activeReaders() == 0,
+            // если память все еще превышает выделенную емкость
             current_capacity = allocated_capacity_.load(std::memory_order_acquire);
             size_t tracked_bytes = 0;
             for (const auto& [u, node]: cache_entries_) {

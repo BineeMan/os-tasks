@@ -57,7 +57,7 @@ namespace proxy::net {
         };
 
         void handleWakeup();
-        void completeTasks();
+        void completePendingTasks();
         void processTimers();
         int computePollTimeoutMs() const;
         void cleanupRemovedFds();

@@ -167,7 +167,7 @@ namespace proxy::net {
             const ssize_t n = ::recv(client_sock_.fd(), buf, sizeof(buf), 0);
             if (n > 0) {
                 const http::ParseResult res = http_request_parser_.feed(
-                    reinterpret_cast<const char *>(buf), static_cast<size_t>(n));
+                    reinterpret_cast<const char*>(buf), static_cast<size_t>(n));
 
                 if (res == http::ParseResult::Incomplete) {
                     continue;
@@ -213,32 +213,28 @@ namespace proxy::net {
 
             if (lookup_result.is_leader) {
                 std::string serialized_req = http_request_parser_.serializeForUpstream();
-                auto entry_ptr = cache_entry_;
+                auto cache_entry_ptr = cache_entry_;
                 http::HttpRequest req_copy = req;
                 auto on_created = on_upstream_created_;
                 EventLoop* up_loop_ptr = &upstream_loop_;
                 DnsResolver* dns_ptr = &dns_resolver_;
 
-                upstream_loop_.post([ up_loop_ptr,
-                        dns_ptr,
-                        entry_ptr,
-                        req_copy = std::move(req_copy),
-                        serialized_req = std::move(serialized_req),
-                        on_created = std::move(on_created)
-                    ]
-                    () mutable {
+                upstream_loop_.post([up_loop_ptr, dns_ptr, cache_entry_ptr, req_copy = std::move(req_copy),
+                    serialized_req = std::move(serialized_req),
+                    on_created = std::move(on_created)
+                    ] () mutable {
                         UpstreamSession::Callbacks callbacks;
-                        callbacks.on_headers = [entry_ptr] (const http::HttpResponseHead& head, const std::string& hdrs) {
-                                    entry_ptr->onUpstreamHeaders(head, hdrs);
-                                };
-                        callbacks.on_body_chunk = [entry_ptr](std::vector<uint8_t>&& chunk) {
-                            entry_ptr->appendBodyChunk(std::move(chunk));
+                        callbacks.on_headers = [cache_entry_ptr] (const http::HttpResponseHead& head, const std::string& headers) {
+                            cache_entry_ptr->onUpstreamHeaders(head, headers);
                         };
-                        callbacks.on_complete = [entry_ptr]() {
-                            entry_ptr->markComplete();
+                        callbacks.on_body_chunk = [cache_entry_ptr](std::vector<uint8_t>&& chunk) {
+                            cache_entry_ptr->appendBodyChunk(std::move(chunk));
                         };
-                        callbacks.on_error = [entry_ptr](int code, const std::string& reason) {
-                            entry_ptr->markError(code, reason);
+                        callbacks.on_complete = [cache_entry_ptr]() {
+                            cache_entry_ptr->markComplete();
+                        };
+                        callbacks.on_error = [cache_entry_ptr](int code, const std::string& reason) {
+                            cache_entry_ptr->markError(code, reason);
                         };
 
                         auto upstream = std::make_shared<UpstreamSession>(
@@ -246,21 +242,22 @@ namespace proxy::net {
                             *dns_ptr,
                             std::move(req_copy),
                             std::move(serialized_req),
-                            std::move(callbacks));
+                            std::move(callbacks)
+                        );
 
                         if (on_created) {
                             on_created(upstream);
                         }
 
                         std::weak_ptr<UpstreamSession> session_ptr = upstream;
-                        entry_ptr->setUpstreamPauseCallback([session_ptr, up_loop_ptr](bool paused) {
+                        cache_entry_ptr->setUpstreamPauseCallback([session_ptr, up_loop_ptr](bool paused) {
                             up_loop_ptr->post([session_ptr, paused]() {
                                 if (auto up = session_ptr.lock()) {
                                     up->setReadPaused(paused);
                                 }
                             });
                         });
-                        entry_ptr->setUpstreamCancelCallback([session_ptr, up_loop_ptr]() {
+                        cache_entry_ptr->setUpstreamCancelCallback([session_ptr, up_loop_ptr]() {
                             up_loop_ptr->post([session_ptr]() {
                                 if (auto up = session_ptr.lock()) {
                                     up->cancel();
