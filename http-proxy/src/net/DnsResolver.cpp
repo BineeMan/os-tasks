@@ -101,9 +101,9 @@ namespace proxy::net {
         DnsResult result;
 
         addrinfo addr_info{};
-        addr_info.ai_family = AF_UNSPEC;
-        addr_info.ai_socktype = SOCK_STREAM;
-        addr_info.ai_protocol = IPPROTO_TCP;
+        addr_info.ai_family = AF_UNSPEC; // IPv4 или IPv6
+        addr_info.ai_socktype = SOCK_STREAM; // потоковые сокеты (TCP)
+        addr_info.ai_protocol = IPPROTO_TCP; // протокол TCP
 
         const std::string port_str = std::to_string(port);
         addrinfo* raw_list = nullptr;

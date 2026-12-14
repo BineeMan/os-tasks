@@ -33,7 +33,7 @@ namespace proxy::cache {
         if (prev == 1) {
             CancelUpstreamCallback cancel_cb;
             {
-                std::lock_guard<std::mutex> lock(mutex_);
+                std::lock_guard lock(mutex_);
                 if (state_ == State::Bypassed) {
                     data_.clear();
                     data_.shrink_to_fit();
@@ -55,9 +55,7 @@ namespace proxy::cache {
         }
     }
 
-    void CacheEntry::notifySubscribersLocked(
-        std::vector<std::pair<net::EventLoop*, std::function<void()>>>& out
-    ) {
+    void CacheEntry::notifySubscribersLocked(std::vector<std::pair<net::EventLoop*, std::function<void()>>>& out) {
         out.reserve(subscribers_.size());
         for (const auto& sub: subscribers_) {
             if (sub.event_loop && sub.on_update) {
@@ -67,7 +65,7 @@ namespace proxy::cache {
     }
 
     void CacheEntry::dispatchNotifications(
-        std::vector<std::pair<net::EventLoop *, std::function<void()> > >& targets) {
+        std::vector<std::pair<net::EventLoop*, std::function<void()>>>& targets) {
         for (auto& [loop, cb]: targets) {
             if (loop && cb) {
                 loop->post(std::move(cb));
@@ -81,7 +79,7 @@ namespace proxy::cache {
         std::function<void()> immediate_cb;
 
         {
-            std::lock_guard<std::mutex> lock(mutex_);
+            std::lock_guard lock(mutex_);
             id = next_sub_id_++;
             subscribers_.push_back(Subscriber{
                 .id = id, .event_loop = loop, .on_update = on_update, .read_offset = 0, .paused = false
@@ -105,7 +103,7 @@ namespace proxy::cache {
         bool pause_changed = false;
 
         {
-            std::lock_guard<std::mutex> lock(mutex_);
+            std::lock_guard lock(mutex_);
             std::erase_if(
                 subscribers_,
                 [sub_id](const Subscriber& s) { return s.id == sub_id; }
@@ -134,11 +132,11 @@ namespace proxy::cache {
         bool pause_changed = false;
 
         {
-            std::lock_guard<std::mutex> lock(mutex_);
-            for (auto& sub: subscribers_) {
-                if (sub.id == sub_id) {
-                    sub.read_offset = offset;
-                    sub.paused = backpressure_paused;
+            std::lock_guard lock(mutex_);
+            for (auto& subscriber: subscribers_) {
+                if (subscriber.id == sub_id) {
+                    subscriber.read_offset = offset;
+                    subscriber.paused = backpressure_paused;
                     break;
                 }
             }
@@ -161,14 +159,14 @@ namespace proxy::cache {
     }
 
     void CacheEntry::setUpstreamPauseCallback(PauseUpstreamCallback cb) {
-        std::lock_guard<std::mutex> lock(mutex_);
+        std::lock_guard lock(mutex_);
         pause_upstream_cb_ = std::move(cb);
     }
 
     void CacheEntry::setUpstreamCancelCallback(CancelUpstreamCallback cb) {
         bool cancel_immediately = false;
         {
-            std::lock_guard<std::mutex> lock(mutex_);
+            std::lock_guard lock(mutex_);
             if (state_ == State::Bypassed && active_readers_.load(std::memory_order_acquire) == 0) {
                 cancel_immediately = true;
             } else {
@@ -224,7 +222,7 @@ namespace proxy::cache {
                 break;
             }
         }
-        upstream_paused_ = any_paused || (data_.size() > 512 * 1024);
+        upstream_paused_ = any_paused || (data_.size() > 512 * 1024); // Если хоть один клиент забил буфер сверх 512КБ
     }
 
     // принимает от UpstreamSession распарсенные и готовые к отправке заголовки ответа сервера,
@@ -283,7 +281,7 @@ namespace proxy::cache {
             return;
         }
 
-        std::vector<std::pair<net::EventLoop *, std::function<void()> > > targets;
+        std::vector<std::pair<net::EventLoop*, std::function<void()>>> targets;
         bool should_invalidate = false;
         PauseUpstreamCallback pause_cb;
         CancelUpstreamCallback cancel_cb;
@@ -291,7 +289,7 @@ namespace proxy::cache {
         bool pause_changed = false;
 
         {
-            std::lock_guard<std::mutex> lock(mutex_);
+            std::lock_guard lock(mutex_);
             if (state_ == State::Failed) {
                 return;
             }
@@ -394,7 +392,7 @@ namespace proxy::cache {
     }
 
     std::optional<std::string> CacheEntry::getHeadersIfReady() const {
-        std::lock_guard<std::mutex> lock(mutex_);
+        std::lock_guard lock(mutex_);
         if (!headers_ready_) {
             return std::nullopt;
         }
@@ -403,7 +401,7 @@ namespace proxy::cache {
 
     CacheEntry::ReadResult CacheEntry::readFrom(size_t offset, size_t max_bytes) const {
         ReadResult res;
-        std::lock_guard<std::mutex> lock(mutex_);
+        std::lock_guard lock(mutex_);
 
         if (state_ == State::Failed) {
             res.has_error = true;
@@ -433,7 +431,7 @@ namespace proxy::cache {
     }
 
     bool CacheEntry::isExpired(Clock::time_point now) const {
-        std::lock_guard<std::mutex> lock(mutex_);
+        std::lock_guard lock(mutex_);
         if (state_ == State::Failed || state_ == State::Bypassed) {
             return true;
         }

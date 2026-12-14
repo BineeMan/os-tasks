@@ -64,7 +64,6 @@ private:
     std::atomic<size_t> allocated_capacity_;
     std::atomic<size_t> used_bytes_{0};
 
-
     mutable std::mutex gc_mutex_;
     std::condition_variable gc_condition_variable_;
     bool gc_wakeup_flag_ = false;

@@ -106,7 +106,7 @@ namespace proxy::cache {
 
     void CacheManager::runMaintenanceCycle() {
         const auto now = CacheEntry::Clock::now();
-        std::vector<std::shared_ptr<CacheEntry> > retired_entries;
+        std::vector<std::shared_ptr<CacheEntry>> retired_entries;
 
         {
             std::lock_guard<std::mutex> lock(mutex_);

@@ -161,13 +161,13 @@ namespace proxy::net {
     }
 
     void ClientSession::handleClientRead() {
-        uint8_t buf[16384];
+        constexpr size_t buf_size = 16384; // 16 КБ
+        uint8_t buf[buf_size];
 
         while (state_ == State::ReadingRequestHeaders) {
-            const ssize_t n = ::recv(client_sock_.fd(), buf, sizeof(buf), 0);
+            const ssize_t n = ::recv(client_sock_.fd(), buf, buf_size, 0);
             if (n > 0) {
-                const http::ParseResult res = http_request_parser_.feed(
-                    reinterpret_cast<const char*>(buf), static_cast<size_t>(n));
+                const http::ParseResult res = http_request_parser_.feed(reinterpret_cast<const char*>(buf), static_cast<size_t>(n));
 
                 if (res == http::ParseResult::Incomplete) {
                     continue;
@@ -317,7 +317,7 @@ namespace proxy::net {
             }
         }
 
-        const bool paused = (queued_out_bytes_ >= kHighWatermarkBytes);
+        const bool paused = (queued_out_bytes_ >= kHighWatermarkBytes); // Превысили лимит
         cache_entry_->updateSubscriberOffset(cache_subscriber_id_, cache_read_offset_, paused);
 
         if (cache_eof_reached_) {

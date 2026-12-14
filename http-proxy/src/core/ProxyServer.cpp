@@ -117,8 +117,7 @@ namespace proxy::core {
 
     void ProxyServer::registerUpstream(const std::shared_ptr<net::UpstreamSession>& upstream) {
         std::lock_guard lock(upstream_sessions_mutex_);
-        std::erase_if(active_upstreams_,
-                      [](const auto& weak_up) { return weak_up.expired(); });
+        std::erase_if(active_upstreams_,[](const auto& weak_up) { return weak_up.expired(); });
         active_upstreams_.push_back(upstream);
     }
 

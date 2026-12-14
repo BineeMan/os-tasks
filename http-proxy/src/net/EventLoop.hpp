@@ -11,7 +11,6 @@
 #include <vector>
 
 namespace proxy::net {
-
     class EventLoop {
     public:
         using EventCallback = std::function<void(short revents)>; // returned events
@@ -26,17 +25,20 @@ namespace proxy::net {
 
         // Must be called from the loop's owner thread.
         void addFd(int fd, short events, EventCallback cb);
+
         void updateFd(int fd, short events);
+
         void removeFd(int fd);
 
-        // Thread-safe: schedules a callback to execute on the loop thread and wakes up poll().
         void post(Task task);
+
         void wakeup();
 
         // Schedules a one-shot timer on the loop thread.
         void runAfter(std::chrono::milliseconds delay, Task cb);
 
         void run();
+
         void stop();
 
     private:

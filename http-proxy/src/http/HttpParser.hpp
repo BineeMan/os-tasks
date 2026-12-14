@@ -22,6 +22,7 @@ namespace proxy::http {
         ParseResult feed(const char* data, size_t len);
 
         bool isComplete() const noexcept { return complete_; }
+
         const HttpRequest& get_request() const noexcept { return request_; }
 
         std::string serializeForUpstream() const;

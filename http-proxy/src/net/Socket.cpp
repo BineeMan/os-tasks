@@ -36,7 +36,7 @@ void Socket::close() noexcept {
 }
 
 void Socket::setNonBlocking() {
-    int flags = ::fcntl(fd_, F_GETFL, 0); //file control. Изменить свойства файла
+    int flags = ::fcntl(fd_, F_GETFL, 0); //file control. Изменить свойства файла, F_GETFL - получить флаги.
     if (flags < 0) {
         throw std::system_error(errno, std::generic_category(), "fcntl(F_GETFL)");
     }
@@ -46,7 +46,7 @@ void Socket::setNonBlocking() {
 }
 
 Socket Socket::createNonBlockingTcp(int domain) {
-    int fd = ::socket(domain, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    int fd = ::socket(domain, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0); // SOCK_STREAM = TCP, SOCK_NONBLOCK - неблокирубщий, SOCK_CLOEXEC - закрыть при exec
     if (fd < 0) {
         throw std::system_error(errno, std::generic_category(), "socket");
     }
@@ -56,32 +56,33 @@ Socket Socket::createNonBlockingTcp(int domain) {
 Socket Socket::createTcpListener(uint16_t port, int backlog) {
     Socket sock = createNonBlockingTcp(AF_INET);
 
-    int opt = 1;
-    if (const int code = ::setsockopt(sock.fd(), SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt)) < 0) {
-        throw std::system_error(code, std::generic_category(), "setsockopt(SO_REUSEADDR)");
+    int option_value = 1;
+    // SOL_SOCKET = сам сокет
+    if (::setsockopt(sock.fd(), SOL_SOCKET, SO_REUSEADDR, &option_value, sizeof(option_value)) < 0) { // Разрешает повторно использовать порт (если он ещё в состоянии TIME_WAIT)
+        throw std::system_error(errno, std::generic_category(), "setsockopt(SO_REUSEADDR)");
     }
 
-    sockaddr_in addr{ };
-    addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = htonl(INADDR_ANY);
-    addr.sin_port = htons(port);
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;  // IPv4
+    addr.sin_addr.s_addr = htonl(INADDR_ANY); // слушать на всех интерфейсах (0.0.0.0)
+    addr.sin_port = htons(port); // порт в сетевом порядке байт
 
-    if (const int code = ::bind(sock.fd(), reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) < 0) {
-        throw std::system_error(code, std::generic_category(), "bind");
+    if (::bind(sock.fd(), reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) < 0) {
+        throw std::system_error(errno, std::generic_category(), "bind");
     }
 
-    if (const int code = ::listen(sock.fd(), backlog) < 0) {
-        throw std::system_error(code, std::generic_category(), "listen");
+    if (::listen(sock.fd(), backlog) < 0) { // backlog - сколько соединений могут висеть в очереди, ожидая accept
+        throw std::system_error(errno, std::generic_category(), "listen");
     }
 
     return sock;
 }
 
 std::optional<Socket> Socket::acceptClient(std::string* client_addr) const {
-    sockaddr_storage ss{};
-    socklen_t len = sizeof(ss);
+    sockaddr_storage ss{}; // буфер
+    socklen_t ss_len = sizeof(ss);
 
-    int client_fd = ::accept4(fd_, reinterpret_cast<sockaddr*>(&ss), &len, SOCK_NONBLOCK | SOCK_CLOEXEC);
+    int client_fd = ::accept4(fd_, reinterpret_cast<sockaddr*>(&ss), &ss_len, SOCK_NONBLOCK | SOCK_CLOEXEC);
     if (client_fd < 0) {
         if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
             return std::nullopt;

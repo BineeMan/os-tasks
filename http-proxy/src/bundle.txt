@@ -36,7 +36,7 @@ namespace proxy::cache {
         if (prev == 1) {
             CancelUpstreamCallback cancel_cb;
             {
-                std::lock_guard<std::mutex> lock(mutex_);
+                std::lock_guard lock(mutex_);
                 if (state_ == State::Bypassed) {
                     data_.clear();
                     data_.shrink_to_fit();
@@ -58,9 +58,7 @@ namespace proxy::cache {
         }
     }
 
-    void CacheEntry::notifySubscribersLocked(
-        std::vector<std::pair<net::EventLoop*, std::function<void()>>>& out
-    ) {
+    void CacheEntry::notifySubscribersLocked(std::vector<std::pair<net::EventLoop*, std::function<void()>>>& out) {
         out.reserve(subscribers_.size());
         for (const auto& sub: subscribers_) {
             if (sub.event_loop && sub.on_update) {
@@ -70,7 +68,7 @@ namespace proxy::cache {
     }
 
     void CacheEntry::dispatchNotifications(
-        std::vector<std::pair<net::EventLoop *, std::function<void()> > >& targets) {
+        std::vector<std::pair<net::EventLoop*, std::function<void()>>>& targets) {
         for (auto& [loop, cb]: targets) {
             if (loop && cb) {
                 loop->post(std::move(cb));
@@ -84,7 +82,7 @@ namespace proxy::cache {
         std::function<void()> immediate_cb;
 
         {
-            std::lock_guard<std::mutex> lock(mutex_);
+            std::lock_guard lock(mutex_);
             id = next_sub_id_++;
             subscribers_.push_back(Subscriber{
                 .id = id, .event_loop = loop, .on_update = on_update, .read_offset = 0, .paused = false
@@ -108,7 +106,7 @@ namespace proxy::cache {
         bool pause_changed = false;
 
         {
-            std::lock_guard<std::mutex> lock(mutex_);
+            std::lock_guard lock(mutex_);
             std::erase_if(
                 subscribers_,
                 [sub_id](const Subscriber& s) { return s.id == sub_id; }
@@ -137,11 +135,11 @@ namespace proxy::cache {
         bool pause_changed = false;
 
         {
-            std::lock_guard<std::mutex> lock(mutex_);
-            for (auto& sub: subscribers_) {
-                if (sub.id == sub_id) {
-                    sub.read_offset = offset;
-                    sub.paused = backpressure_paused;
+            std::lock_guard lock(mutex_);
+            for (auto& subscriber: subscribers_) {
+                if (subscriber.id == sub_id) {
+                    subscriber.read_offset = offset;
+                    subscriber.paused = backpressure_paused;
                     break;
                 }
             }
@@ -164,14 +162,14 @@ namespace proxy::cache {
     }
 
     void CacheEntry::setUpstreamPauseCallback(PauseUpstreamCallback cb) {
-        std::lock_guard<std::mutex> lock(mutex_);
+        std::lock_guard lock(mutex_);
         pause_upstream_cb_ = std::move(cb);
     }
 
     void CacheEntry::setUpstreamCancelCallback(CancelUpstreamCallback cb) {
         bool cancel_immediately = false;
         {
-            std::lock_guard<std::mutex> lock(mutex_);
+            std::lock_guard lock(mutex_);
             if (state_ == State::Bypassed && active_readers_.load(std::memory_order_acquire) == 0) {
                 cancel_immediately = true;
             } else {
@@ -252,6 +250,7 @@ namespace proxy::cache {
             const bool exceeds_max_size =
                     http_head.content_length.has_value() && (*http_head.content_length > max_cache_size_);
 
+            // Не кешируем, если первышаем размер
             if (non_cacheable_status || exceeds_max_size) {
                 if (exceeds_max_size) {
                     core::Logger::instance().info(
@@ -285,7 +284,7 @@ namespace proxy::cache {
             return;
         }
 
-        std::vector<std::pair<net::EventLoop *, std::function<void()> > > targets;
+        std::vector<std::pair<net::EventLoop*, std::function<void()>>> targets;
         bool should_invalidate = false;
         PauseUpstreamCallback pause_cb;
         CancelUpstreamCallback cancel_cb;
@@ -293,7 +292,7 @@ namespace proxy::cache {
         bool pause_changed = false;
 
         {
-            std::lock_guard<std::mutex> lock(mutex_);
+            std::lock_guard lock(mutex_);
             if (state_ == State::Failed) {
                 return;
             }
@@ -302,6 +301,8 @@ namespace proxy::cache {
 
             if (state_ == State::Loading) {
                 const size_t total_entry_bytes = serialized_headers_.size() + data_.size();
+
+                // Если запись превышает max_cache_size_, то переводим в bypassed режим на лету
                 if (total_entry_bytes > max_cache_size_) {
                     core::Logger::instance().info(
                         "Streamed resource exceeded --cache-max-size (" +
@@ -394,7 +395,7 @@ namespace proxy::cache {
     }
 
     std::optional<std::string> CacheEntry::getHeadersIfReady() const {
-        std::lock_guard<std::mutex> lock(mutex_);
+        std::lock_guard lock(mutex_);
         if (!headers_ready_) {
             return std::nullopt;
         }
@@ -403,7 +404,7 @@ namespace proxy::cache {
 
     CacheEntry::ReadResult CacheEntry::readFrom(size_t offset, size_t max_bytes) const {
         ReadResult res;
-        std::lock_guard<std::mutex> lock(mutex_);
+        std::lock_guard lock(mutex_);
 
         if (state_ == State::Failed) {
             res.has_error = true;
@@ -433,7 +434,7 @@ namespace proxy::cache {
     }
 
     bool CacheEntry::isExpired(Clock::time_point now) const {
-        std::lock_guard<std::mutex> lock(mutex_);
+        std::lock_guard lock(mutex_);
         if (state_ == State::Failed || state_ == State::Bypassed) {
             return true;
         }
@@ -726,7 +727,7 @@ namespace proxy::cache {
                 // Move to front of LRU
                 lru_list_.splice(lru_list_.begin(), lru_list_, node.lru_it);
                 core::Logger::instance().debug("Cache HIT / Singleflight join", -1, url);
-                return LookupResult{.cache_data = node.cache_data, .is_leader = false};
+                return LookupResult { .cache_data = node.cache_data, .is_leader = false };
             }
 
             // Entry expired or failed -> remove from map so a fresh fetch starts.
@@ -745,10 +746,10 @@ namespace proxy::cache {
         entry->addReader();
 
         lru_list_.push_front(url);
-        cache_entries_.emplace(url, MapNode{entry, lru_list_.begin()});
+        cache_entries_.emplace(url, MapNode {.cache_data = entry, .lru_it = lru_list_.begin()});
 
         core::Logger::instance().debug("Cache MISS -> starting upstream fetch", -1, url);
-        return LookupResult{.cache_data = std::move(entry), .is_leader = true};
+        return LookupResult { .cache_data = std::move(entry), .is_leader = true };
     }
 
     void CacheManager::invalidateEntry(const std::string& url, CacheEntry* target) {
@@ -807,7 +808,7 @@ namespace proxy::cache {
 
     void CacheManager::runMaintenanceCycle() {
         const auto now = CacheEntry::Clock::now();
-        std::vector<std::shared_ptr<CacheEntry> > retired_entries;
+        std::vector<std::shared_ptr<CacheEntry>> retired_entries;
 
         {
             std::lock_guard<std::mutex> lock(mutex_);
@@ -840,7 +841,8 @@ namespace proxy::cache {
                 }
             }
 
-            // 3. Вытеснение самых давно неиспользуемых записей (LRU) с activeReaders() == 0, если память все еще превышает выделенную емкость
+            // 3. Вытеснение наиболее давно неиспользуемых записей (LRU) с activeReaders() == 0,
+            // если память все еще превышает выделенную емкость
             current_capacity = allocated_capacity_.load(std::memory_order_acquire);
             size_t tracked_bytes = 0;
             for (const auto& [u, node]: cache_entries_) {
@@ -940,7 +942,6 @@ private:
 
     std::atomic<size_t> allocated_capacity_;
     std::atomic<size_t> used_bytes_{0};
-
 
     mutable std::mutex gc_mutex_;
     std::condition_variable gc_condition_variable_;
@@ -1373,8 +1374,7 @@ namespace proxy::core {
 
     void ProxyServer::registerUpstream(const std::shared_ptr<net::UpstreamSession>& upstream) {
         std::lock_guard lock(upstream_sessions_mutex_);
-        std::erase_if(active_upstreams_,
-                      [](const auto& weak_up) { return weak_up.expired(); });
+        std::erase_if(active_upstreams_,[](const auto& weak_up) { return weak_up.expired(); });
         active_upstreams_.push_back(upstream);
     }
 
@@ -1414,7 +1414,7 @@ namespace proxy::core {
                 }
 
                 auto weak_holder = std::make_shared<std::weak_ptr<net::ClientSession> >();
-                auto session = std::make_shared<net::ClientSession>(
+                const auto session = std::make_shared<net::ClientSession>(
                     target_loop,
                     upstream_loop_,
                     dns_resolver_,
@@ -1912,7 +1912,7 @@ namespace proxy::http {
         if (method != "GET") {
             return false;
         }
-        if (version != "HTTP/1.0") {
+        if (version != "HTTP/1.0" && version != "HTTP/1.1") {
             return false;
         }
 
@@ -2108,7 +2108,7 @@ namespace proxy::http {
         }
 
         std::string_view version = line.substr(0, sp1);
-        if (version != "HTTP/1.0") {
+        if (version != "HTTP/1.0" && version != "HTTP/1.1") {
             return false;
         }
         head_.http_version = std::string(version);
@@ -2183,6 +2183,7 @@ namespace proxy::http {
         ParseResult feed(const char* data, size_t len);
 
         bool isComplete() const noexcept { return complete_; }
+
         const HttpRequest& get_request() const noexcept { return request_; }
 
         std::string serializeForUpstream() const;
@@ -2278,24 +2279,19 @@ namespace proxy::http {
 #include <string>
 
 int main(int argc, char* argv[]) {
-    using proxy::core::Config;
-    using proxy::core::Logger;
-    using proxy::core::ProxyServer;
-    using proxy::core::SignalHandler;
-
     try {
-        SignalHandler::blockTerminationSignals();
+        proxy::core::SignalHandler::blockTerminationSignals();
 
-        const auto cfg_opt = Config::parseArgs(argc, argv);
+        const auto cfg_opt = proxy::core::Config::parseArgs(argc, argv);
         if (!cfg_opt.has_value()) {
             return 0;
         }
 
-        ProxyServer server(*cfg_opt);
+        proxy::core::ProxyServer server(*cfg_opt);
         server.run();
         return 0;
     } catch (const std::exception& ex) {
-        Logger::instance().error(std::string("Fatal error: ") + ex.what());
+        proxy::core::Logger::instance().error(std::string("Fatal error: ") + ex.what());
         return 1;
     }
 }
@@ -2464,13 +2460,13 @@ namespace proxy::net {
     }
 
     void ClientSession::handleClientRead() {
-        uint8_t buf[16384];
+        constexpr size_t buf_size = 16384; // 16 КБ
+        uint8_t buf[buf_size];
 
         while (state_ == State::ReadingRequestHeaders) {
-            const ssize_t n = ::recv(client_sock_.fd(), buf, sizeof(buf), 0);
+            const ssize_t n = ::recv(client_sock_.fd(), buf, buf_size, 0);
             if (n > 0) {
-                const http::ParseResult res = http_request_parser_.feed(
-                    reinterpret_cast<const char *>(buf), static_cast<size_t>(n));
+                const http::ParseResult res = http_request_parser_.feed(reinterpret_cast<const char*>(buf), static_cast<size_t>(n));
 
                 if (res == http::ParseResult::Incomplete) {
                     continue;
@@ -2516,61 +2512,59 @@ namespace proxy::net {
 
             if (lookup_result.is_leader) {
                 std::string serialized_req = http_request_parser_.serializeForUpstream();
-                auto entry_ptr = cache_entry_;
+                auto cache_entry_ptr = cache_entry_;
                 http::HttpRequest req_copy = req;
                 auto on_created = on_upstream_created_;
                 EventLoop* up_loop_ptr = &upstream_loop_;
                 DnsResolver* dns_ptr = &dns_resolver_;
 
-                upstream_loop_.post([up_loop_ptr,
-                        dns_ptr,
-                        entry_ptr,
-                        req_copy = std::move(req_copy),
-                        serialized_req = std::move(serialized_req),
-                        on_created = std::move(on_created)
-                        ]() mutable {
-                            UpstreamSession::Callbacks callbacks;
-                            callbacks.on_headers = [entry_ptr](const http::HttpResponseHead& head, const std::string& hdrs) {
-                                entry_ptr->onUpstreamHeaders(head, hdrs);
-                            };
-                            callbacks.on_body_chunk = [entry_ptr](std::vector<uint8_t>&& chunk) {
-                                entry_ptr->appendBodyChunk(std::move(chunk));
-                            };
-                            callbacks.on_complete = [entry_ptr]() {
-                                entry_ptr->markComplete();
-                            };
-                            callbacks.on_error = [entry_ptr](int code, const std::string& reason) {
-                                entry_ptr->markError(code, reason);
-                            };
+                upstream_loop_.post([up_loop_ptr, dns_ptr, cache_entry_ptr, req_copy = std::move(req_copy),
+                    serialized_req = std::move(serialized_req),
+                    on_created = std::move(on_created)
+                    ] () mutable {
+                        UpstreamSession::Callbacks callbacks;
+                        callbacks.on_headers = [cache_entry_ptr] (const http::HttpResponseHead& head, const std::string& headers) {
+                            cache_entry_ptr->onUpstreamHeaders(head, headers);
+                        };
+                        callbacks.on_body_chunk = [cache_entry_ptr](std::vector<uint8_t>&& chunk) {
+                            cache_entry_ptr->appendBodyChunk(std::move(chunk));
+                        };
+                        callbacks.on_complete = [cache_entry_ptr]() {
+                            cache_entry_ptr->markComplete();
+                        };
+                        callbacks.on_error = [cache_entry_ptr](int code, const std::string& reason) {
+                            cache_entry_ptr->markError(code, reason);
+                        };
 
-                            auto upstream = std::make_shared<UpstreamSession>(
-                                *up_loop_ptr,
-                                *dns_ptr,
-                                std::move(req_copy),
-                                std::move(serialized_req),
-                                std::move(callbacks));
+                        auto upstream = std::make_shared<UpstreamSession>(
+                            *up_loop_ptr,
+                            *dns_ptr,
+                            std::move(req_copy),
+                            std::move(serialized_req),
+                            std::move(callbacks)
+                        );
 
-                            if (on_created) {
-                                on_created(upstream);
-                            }
+                        if (on_created) {
+                            on_created(upstream);
+                        }
 
-                            std::weak_ptr<UpstreamSession> session_ptr = upstream;
-                            entry_ptr->setUpstreamPauseCallback([session_ptr, up_loop_ptr](bool paused) {
-                                up_loop_ptr->post([session_ptr, paused]() {
-                                    if (auto up = session_ptr.lock()) {
-                                        up->setReadPaused(paused);
-                                    }
-                                });
+                        std::weak_ptr<UpstreamSession> session_ptr = upstream;
+                        cache_entry_ptr->setUpstreamPauseCallback([session_ptr, up_loop_ptr](bool paused) {
+                            up_loop_ptr->post([session_ptr, paused]() {
+                                if (auto up = session_ptr.lock()) {
+                                    up->setReadPaused(paused);
+                                }
                             });
-                            entry_ptr->setUpstreamCancelCallback([session_ptr, up_loop_ptr]() {
-                                up_loop_ptr->post([session_ptr]() {
-                                    if (auto up = session_ptr.lock()) {
-                                        up->cancel();
-                                    }
-                                });
+                        });
+                        cache_entry_ptr->setUpstreamCancelCallback([session_ptr, up_loop_ptr]() {
+                            up_loop_ptr->post([session_ptr]() {
+                                if (auto up = session_ptr.lock()) {
+                                    up->cancel();
+                                }
                             });
+                        });
 
-                            upstream->start();
+                        upstream->start();
                     });
             }
 
@@ -2622,7 +2616,7 @@ namespace proxy::net {
             }
         }
 
-        const bool paused = (queued_out_bytes_ >= kHighWatermarkBytes);
+        const bool paused = (queued_out_bytes_ >= kHighWatermarkBytes); // Превысили лимит
         cache_entry_->updateSubscriberOffset(cache_subscriber_id_, cache_read_offset_, paused);
 
         if (cache_eof_reached_) {
@@ -2894,9 +2888,9 @@ namespace proxy::net {
         DnsResult result;
 
         addrinfo addr_info{};
-        addr_info.ai_family = AF_UNSPEC;
-        addr_info.ai_socktype = SOCK_STREAM;
-        addr_info.ai_protocol = IPPROTO_TCP;
+        addr_info.ai_family = AF_UNSPEC; // IPv4 или IPv6
+        addr_info.ai_socktype = SOCK_STREAM; // потоковые сокеты (TCP)
+        addr_info.ai_protocol = IPPROTO_TCP; // протокол TCP
 
         const std::string port_str = std::to_string(port);
         addrinfo* raw_list = nullptr;
@@ -3020,213 +3014,213 @@ namespace proxy::net {
 #include <unistd.h>
 
 namespace proxy::net {
-
-EventLoop::EventLoop() {
-    wakeup_fd_ = ::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC); // EFD_NONBLOCK - неблокирующий, EFD_CLOEXEC = close-on-exec
-    if (wakeup_fd_ < 0) {
-        throw std::system_error(errno, std::generic_category(), "eventfd");
-    }
-
-    handlers_.emplace(wakeup_fd_, FdHandler{
-        POLLIN,
-        [this](short) { handleWakeup(); },
-        false
-    });
-}
-
-EventLoop::~EventLoop() {
-    if (wakeup_fd_ >= 0) {
-        ::close(wakeup_fd_);
-        wakeup_fd_ = -1;
-    }
-}
-
-void EventLoop::addFd(int fd, short events, EventCallback cb) {
-    auto fd_handler = handlers_.find(fd);
-    if (fd_handler != handlers_.end()) {
-        fd_handler->second.events = events;
-        fd_handler->second.callback = std::move(cb);
-        fd_handler->second.removed = false;
-        return;
-    }
-    handlers_.emplace(fd, FdHandler{events, std::move(cb), false});
-}
-
-void EventLoop::updateFd(int fd, short events) {
-    auto it = handlers_.find(fd);
-    if (it != handlers_.end() && !it->second.removed) {
-        it->second.events = events;
-    }
-}
-
-void EventLoop::removeFd(int fd) {
-    auto it = handlers_.find(fd);
-    if (it != handlers_.end()) {
-        it->second.removed = true;
-        it->second.callback = nullptr;
-        has_removed_fds_ = true;
-    }
-}
-
-void EventLoop::post(Task task) {
-    {
-        std::lock_guard<std::mutex> lock(task_mutex_);
-        pending_tasks_.push_back(std::move(task));
-    }
-    wakeup();
-}
-
-void EventLoop::wakeup() {
-    uint64_t one = 1;
-    ssize_t n = ::write(wakeup_fd_, &one, sizeof(one));
-    if (n < 0 && errno != EAGAIN && errno != EINTR) { //EAGAIN - близок к UINT64_MAX, EINTR- вызов прерван сигналом
-        // Ignore only if wakeup_fd is already saturated; otherwise report error.
-        throw std::system_error(errno, std::generic_category(), "write(eventfd)");
-    }
-}
-
-void EventLoop::handleWakeup() {
-    uint64_t val = 0;
-    while (true) {
-        ssize_t n = ::read(wakeup_fd_, &val, sizeof(val));
-        if (n < 0) {
-            if (errno == EAGAIN || errno == EWOULDBLOCK) {
-                break; // счётчик пуст - все прочитали
-            }
-            if (errno == EINTR) {
-                continue; // прервано сигналом - повторяем
-            }
-            throw std::system_error(errno, std::generic_category(), "read(eventfd)");
-        }
-        if (n == 0) {
-            break;
-        }
-    }
-}
-
-void EventLoop::runAfter(std::chrono::milliseconds delay, Task cb) {
-    timers_.push(TimerItem{
-        Clock::now() + delay,
-        next_timer_id_++,
-        std::move(cb)
-    });
-}
-
-int EventLoop::computePollTimeoutMs() const {
-    if (!running_.load(std::memory_order_acquire)) {
-        return 0;
-    }
-    {
-        std::lock_guard<std::mutex> lock(task_mutex_);
-        if (!pending_tasks_.empty()) {
-            return 0;
-        }
-    }
-    if (timers_.empty()) {
-        return -1; // -1 - спать неопределенное время
-    }
-
-    const auto now = Clock::now();
-    const auto next_deadline = timers_.top().deadline;
-    if (next_deadline <= now) {
-        return 0;
-    }
-
-    const auto diff = std::chrono::duration_cast<std::chrono::milliseconds>(next_deadline - now).count();
-    return static_cast<int>(std::min<int64_t>(diff + 1, 60000));
-}
-
-void EventLoop::completeTasks() {
-    std::vector<Task> tasks;
-    {
-        std::lock_guard<std::mutex> lock(task_mutex_);
-        tasks.swap(pending_tasks_);
-    }
-    for (auto& task : tasks) {
-        if (task) {
-            task();
-        }
-    }
-}
-
-void EventLoop::processTimers() {
-    const auto now = Clock::now();
-    while (!timers_.empty() && timers_.top().deadline <= now) {
-        Task cb = std::move(const_cast<TimerItem&>(timers_.top()).callback);
-        timers_.pop();
-        if (cb) {
-            cb();
-        }
-    }
-}
-
-void EventLoop::cleanupRemovedFds() {
-    if (!has_removed_fds_) {
-        return;
-    }
-    for (auto it = handlers_.begin(); it != handlers_.end();) {
-        if (it->second.removed) {
-            it = handlers_.erase(it);
-        } else {
-            ++it;
-        }
-    }
-    has_removed_fds_ = false;
-}
-
-void EventLoop::run() {
-    running_.store(true, std::memory_order_release);
-    std::vector<pollfd> poll_fds;
-
-    while (running_.load(std::memory_order_acquire)) {
-        cleanupRemovedFds();
-
-        poll_fds.clear();
-        poll_fds.reserve(handlers_.size());
-        for (const auto& [fd, handler] : handlers_) {
-            if (!handler.removed) {
-                poll_fds.push_back(pollfd{fd, handler.events, 0});
-            }
+    EventLoop::EventLoop() {
+        wakeup_fd_ = ::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+        // EFD_NONBLOCK - неблокирующий, EFD_CLOEXEC = close-on-exec
+        if (wakeup_fd_ < 0) {
+            throw std::system_error(errno, std::generic_category(), "eventfd");
         }
 
-        const int timeout_ms = computePollTimeoutMs();
-        const int ready = ::poll(poll_fds.data(), static_cast<nfds_t>(poll_fds.size()), timeout_ms);
-        if (ready < 0) {
-            if (errno == EINTR) {
-                continue;
-            }
-            throw std::system_error(errno, std::generic_category(), "poll");
-        }
-
-        if (ready > 0) {
-            for (const auto& pfd : poll_fds) {
-                if (pfd.revents == 0) {
-                    continue;
-                }
-                auto it = handlers_.find(pfd.fd);
-                if (it != handlers_.end() && !it->second.removed && it->second.callback) {
-                    it->second.callback(pfd.revents);
-                }
-            }
-        }
-
-        completeTasks();
-        processTimers();
+        handlers_.emplace(wakeup_fd_, FdHandler{
+                              .events = POLLIN,
+                              .callback = [this](short) { handleWakeup(); },
+                              .removed = false
+                          });
     }
 
-    // Drain any final tasks queued right before stop()
-    completeTasks();
-    cleanupRemovedFds();
-}
+    EventLoop::~EventLoop() {
+        if (wakeup_fd_ >= 0) {
+            ::close(wakeup_fd_);
+            wakeup_fd_ = -1;
+        }
+    }
 
-void EventLoop::stop() {
-    bool expected = true;
-    if (running_.compare_exchange_strong(expected, false, std::memory_order_acq_rel)) {
+    void EventLoop::addFd(int fd, short events, EventCallback cb) {
+        auto fd_handler = handlers_.find(fd);
+        if (fd_handler != handlers_.end()) {
+            fd_handler->second.events = events;
+            fd_handler->second.callback = std::move(cb);
+            fd_handler->second.removed = false;
+            return;
+        }
+        handlers_.emplace(fd, FdHandler{.events = events, .callback = std::move(cb), .removed = false});
+    }
+
+    void EventLoop::updateFd(int fd, short events) {
+        auto it = handlers_.find(fd);
+        if (it != handlers_.end() && !it->second.removed) {
+            it->second.events = events;
+        }
+    }
+
+    void EventLoop::removeFd(int fd) {
+        auto it = handlers_.find(fd);
+        if (it != handlers_.end()) {
+            it->second.removed = true;
+            it->second.callback = nullptr;
+            has_removed_fds_ = true;
+        }
+    }
+
+    void EventLoop::post(Task task) {
+        {
+            std::lock_guard<std::mutex> lock(task_mutex_);
+            pending_tasks_.push_back(std::move(task));
+        }
         wakeup();
     }
+
+    void EventLoop::wakeup() {
+        uint64_t one = 1;
+        ssize_t n = ::write(wakeup_fd_, &one, sizeof(one));
+        if (n < 0 && errno != EAGAIN && errno != EINTR) {
+            //EAGAIN - близок к UINT64_MAX, EINTR- вызов прерван сигналом
+            // Ignore only if wakeup_fd is already saturated; otherwise report error.
+            throw std::system_error(errno, std::generic_category(), "write(eventfd)");
+        }
+    }
+
+    void EventLoop::handleWakeup() {
+        uint64_t val = 0;
+        while (true) {
+            ssize_t n = ::read(wakeup_fd_, &val, sizeof(val));
+            if (n < 0) {
+                if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                    break; // счётчик пуст - все прочитали
+                }
+                if (errno == EINTR) {
+                    continue; // прервано сигналом - повторяем
+                }
+                throw std::system_error(errno, std::generic_category(), "read(eventfd)");
+            }
+            if (n == 0) {
+                break;
+            }
+        }
+    }
+
+    void EventLoop::runAfter(std::chrono::milliseconds delay, Task cb) {
+        timers_.push(TimerItem{
+            .deadline = Clock::now() + delay,
+            .id = next_timer_id_++,
+            .callback = std::move(cb)
+        });
+    }
+
+    int EventLoop::computePollTimeoutMs() const {
+        if (!running_.load(std::memory_order_acquire)) {
+            return 0;
+        }
+        {
+            std::lock_guard<std::mutex> lock(task_mutex_);
+            if (!pending_tasks_.empty()) {
+                return 0;
+            }
+        }
+        if (timers_.empty()) {
+            return -1; // -1 - спать неопределенное время
+        }
+
+        const auto now = Clock::now();
+        const auto next_deadline = timers_.top().deadline;
+        if (next_deadline <= now) {
+            return 0;
+        }
+
+        const auto diff = std::chrono::duration_cast<std::chrono::milliseconds>(next_deadline - now).count();
+        return static_cast<int>(std::min<int64_t>(diff + 1, 60000));
+    }
+
+    void EventLoop::completePendingTasks() {
+        std::vector<Task> tasks;
+        {
+            std::lock_guard<std::mutex> lock(task_mutex_);
+            tasks.swap(pending_tasks_);
+        }
+        for (auto& task: tasks) {
+            if (task) {
+                task();
+            }
+        }
+    }
+
+    void EventLoop::processTimers() {
+        const auto now = Clock::now();
+        while (!timers_.empty() && timers_.top().deadline <= now) {
+            Task cb = std::move(const_cast<TimerItem &>(timers_.top()).callback);
+            timers_.pop();
+            if (cb) {
+                cb();
+            }
+        }
+    }
+
+    void EventLoop::cleanupRemovedFds() {
+        if (!has_removed_fds_) {
+            return;
+        }
+        for (auto it = handlers_.begin(); it != handlers_.end();) {
+            if (it->second.removed) {
+                it = handlers_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        has_removed_fds_ = false;
+    }
+
+    void EventLoop::run() {
+        running_.store(true, std::memory_order_release);
+        std::vector<pollfd> poll_fds;
+
+        while (running_.load(std::memory_order_acquire)) {
+            cleanupRemovedFds();
+
+            poll_fds.clear();
+            poll_fds.reserve(handlers_.size());
+            for (const auto& [fd, handler]: handlers_) {
+                if (!handler.removed) {
+                    poll_fds.push_back(pollfd{.fd = fd, .events = handler.events, .revents = 0});
+                }
+            }
+
+            const int timeout_ms = computePollTimeoutMs();
+            const int ready = ::poll(poll_fds.data(), static_cast<nfds_t>(poll_fds.size()), timeout_ms);
+            if (ready < 0) {
+                if (errno == EINTR) {
+                    continue;
+                }
+                throw std::system_error(errno, std::generic_category(), "poll");
+            }
+
+            if (ready > 0) {
+                for (const auto& pfd: poll_fds) {
+                    if (pfd.revents == 0) {
+                        continue;
+                    }
+                    auto it = handlers_.find(pfd.fd);
+                    if (it != handlers_.end() && !it->second.removed && it->second.callback) {
+                        it->second.callback(pfd.revents);
+                    }
+                }
+            }
+
+            completePendingTasks(); // Срочные задачи
+            processTimers();
+        }
+
+        completePendingTasks();
+        cleanupRemovedFds();
+    }
+
+    void EventLoop::stop() {
+        bool expected = true;
+        if (running_.compare_exchange_strong(expected, false, std::memory_order_acq_rel)) {
+            wakeup();
+        }
+    }
 }
 
-}
 // ==================== ./net/EventLoop.hpp ====================
 
 #pragma once
@@ -3242,7 +3236,6 @@ void EventLoop::stop() {
 #include <vector>
 
 namespace proxy::net {
-
     class EventLoop {
     public:
         using EventCallback = std::function<void(short revents)>; // returned events
@@ -3257,17 +3250,20 @@ namespace proxy::net {
 
         // Must be called from the loop's owner thread.
         void addFd(int fd, short events, EventCallback cb);
+
         void updateFd(int fd, short events);
+
         void removeFd(int fd);
 
-        // Thread-safe: schedules a callback to execute on the loop thread and wakes up poll().
         void post(Task task);
+
         void wakeup();
 
         // Schedules a one-shot timer on the loop thread.
         void runAfter(std::chrono::milliseconds delay, Task cb);
 
         void run();
+
         void stop();
 
     private:
@@ -3288,7 +3284,7 @@ namespace proxy::net {
         };
 
         void handleWakeup();
-        void completeTasks();
+        void completePendingTasks();
         void processTimers();
         int computePollTimeoutMs() const;
         void cleanupRemovedFds();
@@ -3347,7 +3343,7 @@ void Socket::close() noexcept {
 }
 
 void Socket::setNonBlocking() {
-    int flags = ::fcntl(fd_, F_GETFL, 0); //file control. Изменить свойства файла
+    int flags = ::fcntl(fd_, F_GETFL, 0); //file control. Изменить свойства файла, F_GETFL - получить флаги.
     if (flags < 0) {
         throw std::system_error(errno, std::generic_category(), "fcntl(F_GETFL)");
     }
@@ -3357,7 +3353,7 @@ void Socket::setNonBlocking() {
 }
 
 Socket Socket::createNonBlockingTcp(int domain) {
-    int fd = ::socket(domain, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    int fd = ::socket(domain, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0); // SOCK_STREAM = TCP, SOCK_NONBLOCK - неблокирубщий, SOCK_CLOEXEC - закрыть при exec
     if (fd < 0) {
         throw std::system_error(errno, std::generic_category(), "socket");
     }
@@ -3367,32 +3363,33 @@ Socket Socket::createNonBlockingTcp(int domain) {
 Socket Socket::createTcpListener(uint16_t port, int backlog) {
     Socket sock = createNonBlockingTcp(AF_INET);
 
-    int opt = 1;
-    if (const int code = ::setsockopt(sock.fd(), SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt)) < 0) {
-        throw std::system_error(code, std::generic_category(), "setsockopt(SO_REUSEADDR)");
+    int option_value = 1;
+    // SOL_SOCKET = сам сокет
+    if (::setsockopt(sock.fd(), SOL_SOCKET, SO_REUSEADDR, &option_value, sizeof(option_value)) < 0) { // Разрешает повторно использовать порт (если он ещё в состоянии TIME_WAIT)
+        throw std::system_error(errno, std::generic_category(), "setsockopt(SO_REUSEADDR)");
     }
 
-    sockaddr_in addr{ };
-    addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = htonl(INADDR_ANY);
-    addr.sin_port = htons(port);
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;  // IPv4
+    addr.sin_addr.s_addr = htonl(INADDR_ANY); // слушать на всех интерфейсах (0.0.0.0)
+    addr.sin_port = htons(port); // порт в сетевом порядке байт
 
-    if (const int code = ::bind(sock.fd(), reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) < 0) {
-        throw std::system_error(code, std::generic_category(), "bind");
+    if (::bind(sock.fd(), reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) < 0) {
+        throw std::system_error(errno, std::generic_category(), "bind");
     }
 
-    if (const int code = ::listen(sock.fd(), backlog) < 0) {
-        throw std::system_error(code, std::generic_category(), "listen");
+    if (::listen(sock.fd(), backlog) < 0) { // backlog - сколько соединений могут висеть в очереди, ожидая accept
+        throw std::system_error(errno, std::generic_category(), "listen");
     }
 
     return sock;
 }
 
 std::optional<Socket> Socket::acceptClient(std::string* client_addr) const {
-    sockaddr_storage ss{};
-    socklen_t len = sizeof(ss);
+    sockaddr_storage ss{}; // буфер
+    socklen_t ss_len = sizeof(ss);
 
-    int client_fd = ::accept4(fd_, reinterpret_cast<sockaddr*>(&ss), &len, SOCK_NONBLOCK | SOCK_CLOEXEC);
+    int client_fd = ::accept4(fd_, reinterpret_cast<sockaddr*>(&ss), &ss_len, SOCK_NONBLOCK | SOCK_CLOEXEC);
     if (client_fd < 0) {
         if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
             return std::nullopt;
